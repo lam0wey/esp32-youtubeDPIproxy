@@ -1,0 +1,8 @@
+.pio
+.vscode/
+*.bin
+*.elf
+*.csv
+!min_spiffs.csv
+!default_16MB.csv
+secrets.h
