@@ -34,7 +34,7 @@ class SwrDnsCache:
         }
 
 class ReactorSessionPool:
-    def __init__(self, max_sessions=6):
+    def __init__(self, max_sessions=5):
         self.max_sessions = max_sessions
         self.sessions = [None] * max_sessions
 
@@ -51,7 +51,7 @@ class ReactorSessionPool:
                 }
                 return i, False # slot, evicted
 
-        # 2. LRU вытеснение простаивающей сессии (простой > 3 сек)
+        # 2. LRU вытеснение простаивающей сессии (простой >= 1.5 сек, как в reactorTask)
         oldest_idx = -1
         oldest_time = now
         for i in range(self.max_sessions):
@@ -60,7 +60,7 @@ class ReactorSessionPool:
                 oldest_time = s['last_act']
                 oldest_idx = i
 
-        if oldest_idx >= 0 and (now - oldest_time) >= 3.0:
+        if oldest_idx >= 0 and (now - oldest_time) >= 1.5:
             evicted = self.sessions[oldest_idx]
             self.sessions[oldest_idx] = {
                 'client': client_fd,
@@ -96,16 +96,16 @@ class TestSwrAndLru(unittest.TestCase):
         pool = ReactorSessionPool(max_sessions=3)
         now = 100.0
         s0, _ = pool.allocate(1, 2, "yt1.com", now)
-        s1, _ = pool.allocate(3, 4, "yt2.com", now + 1)
-        s2, _ = pool.allocate(5, 6, "yt3.com", now + 2)
+        s1, _ = pool.allocate(3, 4, "yt2.com", now + 0.2)
+        s2, _ = pool.allocate(5, 6, "yt3.com", now + 0.4)
         self.assertEqual(len([s for s in pool.sessions if s is not None]), 3)
 
-        # Попытка выделить 4-й слот сразу без простоя (< 3 сек)
-        fail_slot, _ = pool.allocate(7, 8, "yt4.com", now + 2.5)
+        # Попытка выделить 4-й слот сразу без простоя (< 1.5 сек)
+        fail_slot, _ = pool.allocate(7, 8, "yt4.com", now + 1.0)
         self.assertEqual(fail_slot, -1)
 
-        # Выделение спустя 4 сек: старейший s0 (yt1.com) должен вытесниться за < 1 мс!
-        evict_slot, evicted = pool.allocate(7, 8, "yt4.com", now + 5.0)
+        # Выделение спустя 2 сек после последнего простоя: старейший s0 (yt1.com) вытесняется!
+        evict_slot, evicted = pool.allocate(7, 8, "yt4.com", now + 2.0)
         self.assertEqual(evict_slot, 0)
         self.assertTrue(evicted)
         self.assertEqual(pool.sessions[0]['host'], "yt4.com")
