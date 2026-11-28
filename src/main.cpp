@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include "sdkconfig.h"
+#include "esp_vfs_eventfd.h"
 
 #if __has_include("secrets.h")
   #include "secrets.h"
@@ -62,40 +63,139 @@ const IPAddress DNS_SERVER_1(1, 1, 1, 1);
 const IPAddress DNS_SERVER_2(8, 8, 8, 8);
 
 const uint16_t PROXY_PORT = 8080;
-WiFiServer proxyServer(PROXY_PORT, 8);
+int proxyListenFd = -1;
 
-// --- ПУЛ СЛОТОВ И БУФЕРОВ (Внутренняя SRAM WT32-ETH01, без PSRAM) ---
-// 5 клиентов + 2 WS-туннеля: суммарно буферы занимают ~28 КБ DRAM в .bss
-// 2x mbedTLS сессии ~50-60 КБ, сохраняя >170 КБ свободной кучи для lwIP и EMAC
-const int MAX_CLIENTS  = 5;
-const int MAX_WS_SLOTS = 2;
-const size_t STREAM_BUF_SIZE = 4096;
-const size_t HELLO_BUF_SIZE  = 1536;
+// --- СИСТЕМА REACTOR + HANDSHAKE + ISOLATED MGMT / TG-WS (Оптимизировано под WT32-ETH01 0 PSRAM) ---
+#ifdef BOARD_HAS_PSRAM
+  #define MAX_HANDSHAKE_WORKERS 3
+  #define MAX_RELAY_SESSIONS    8
+  #define MAX_STEADY_TUNNELS    8
+  #define MAX_WS_SLOTS          3
+  #define MAX_TX_STALL_BUFS     6
+  #define SWR_DNS_CAPACITY      128
+  #define HS_BUF_SIZE           8192
+  #define HELLO_BUF_SIZE        2048
+  #define BYPASS_BUF_SIZE       4096
+  #define REACTOR_BUF_SIZE      4096
+  #define REACTOR_STALL_SIZE    4096
+  #define TG_WS_BUF_SIZE        4096
+  #define TG_WS_REPLAY_MAX      1024
+  #define MGMT_STACK_BYTES      4096
+#else
+  // WT32-ETH01: жёсткий бюджет под потолок liblwip.a (CONFIG_LWIP_MAX_SOCKETS = 16, MAX_ACTIVE_TCP = 16):
+  // До 5 постоянных пар (10 сокетов: Reactor + TG-WS) + 2 HS воркера (до 4 сокетов) + listen (1) + DNS UDP (1) = 16!
+  #define MAX_HANDSHAKE_WORKERS 2
+  #define MAX_RELAY_SESSIONS    5
+  #define MAX_STEADY_TUNNELS    5
+  #define MAX_WS_SLOTS          2
+  #define MAX_TX_STALL_BUFS     4
+  #define SWR_DNS_CAPACITY      64
+  #define HS_BUF_SIZE           2560
+  #define HELLO_BUF_SIZE        1536
+  #define BYPASS_BUF_SIZE       2048
+  #define REACTOR_BUF_SIZE      1460
+  #define REACTOR_STALL_SIZE    1460
+  #define TG_WS_BUF_SIZE        2048
+  #define TG_WS_REPLAY_MAX      512
+  #define MGMT_STACK_BYTES      3584
+#endif
 
-SemaphoreHandle_t clientSlots;
-SemaphoreHandle_t wsSlots;
-SemaphoreHandle_t tlsHandshakeMutex;
-SemaphoreHandle_t slotMaskMutex;
-SemaphoreHandle_t logMutex;
-SemaphoreHandle_t cacheMutex;
-SemaphoreHandle_t dnsMutex;
-SemaphoreHandle_t wsTlsMutex;
+const int MAX_CLIENTS = MAX_RELAY_SESSIONS;
+
+SemaphoreHandle_t swrDnsMutex = NULL;
+SemaphoreHandle_t dnsIoMutex = NULL;
+SemaphoreHandle_t hsSlots = NULL;
+#define clientSlots hsSlots
+SemaphoreHandle_t wsSlots = NULL;
+SemaphoreHandle_t tlsHandshakeMutex = NULL;
+SemaphoreHandle_t logMutex = NULL;
+SemaphoreHandle_t cacheMutex = NULL;
+SemaphoreHandle_t wsTlsMutex = NULL;
 
 volatile int wsWaitingCount = 0;
+volatile int activeWsCount = 0;
+volatile int activeRelayCount = 0;
 
-bool slotInUse[MAX_CLIENTS];
-static uint8_t streamBuffers[MAX_CLIENTS][STREAM_BUF_SIZE];
-static uint8_t helloBuffers[MAX_CLIENTS][HELLO_BUF_SIZE];
-uint8_t* streamPool[MAX_CLIENTS];
-uint8_t* helloPool[MAX_CLIENTS];
+QueueHandle_t incomingFdQueue = NULL;
+QueueHandle_t mgmtFdQueue = NULL;
+QueueHandle_t reactorAddQueue = NULL;
+QueueHandle_t tgWsQueue = NULL;
+QueueHandle_t dnsRefreshQueue = NULL;
 
-// --- СТАТИЧЕСКИЙ ПУЛ ВОРКЕРОВ FREERTOS (0 байт malloc стеков/TCB в runtime) ---
-#define WORKER_STACK_BYTES 4096
-alignas(16) static StackType_t workerStacks[MAX_CLIENTS][WORKER_STACK_BYTES / sizeof(StackType_t)];
-static StaticTask_t workerTCBs[MAX_CLIENTS];
-static TaskHandle_t workerTaskHandles[MAX_CLIENTS];
-static QueueHandle_t workerQueues[MAX_CLIENTS];
-static WiFiClient clientSlotPool[MAX_CLIENTS];
+// Handshake worker buffers & task handles (каждый воркер использует свой индекс 0..MAX_HANDSHAKE_WORKERS-1)
+static uint8_t hsStreamBuffers[MAX_HANDSHAKE_WORKERS][HS_BUF_SIZE];
+static uint8_t hsHelloBuffers[MAX_HANDSHAKE_WORKERS][HELLO_BUF_SIZE];
+uint8_t* streamPool[MAX_HANDSHAKE_WORKERS];
+uint8_t* helloPool[MAX_HANDSHAKE_WORKERS];
+
+#define HS_STACK_BYTES 4096
+alignas(16) static StackType_t hsWorkerStacks[MAX_HANDSHAKE_WORKERS][HS_STACK_BYTES / sizeof(StackType_t)];
+static StaticTask_t hsWorkerTCBs[MAX_HANDSHAKE_WORKERS];
+static TaskHandle_t hsWorkerHandles[MAX_HANDSHAKE_WORKERS];
+
+// Isolated Management & Background SWR DNS Task (никогда не блокируется видеопотоками!)
+alignas(16) static StackType_t mgmtTaskStack[MGMT_STACK_BYTES / sizeof(StackType_t)];
+static StaticTask_t mgmtTCB;
+static TaskHandle_t mgmtHandle;
+
+// Dedicated Telegram WS Workers (не занимают Handshake-воркеров на 45с!)
+#define TG_WS_STACK_BYTES 4608
+alignas(16) static StackType_t tgWsStacks[MAX_WS_SLOTS][TG_WS_STACK_BYTES / sizeof(StackType_t)];
+static StaticTask_t tgWsTCBs[MAX_WS_SLOTS];
+static TaskHandle_t tgWsHandles[MAX_WS_SLOTS];
+static uint8_t tgWsStreamBuffers[MAX_WS_SLOTS][TG_WS_BUF_SIZE];
+
+struct TgWsJob {
+    int clientFd;
+    int dcId;
+    size_t replayLen;
+    uint8_t replayBuf[TG_WS_REPLAY_MAX];
+};
+static TgWsJob tgWsJobs[MAX_WS_SLOTS];
+static bool tgWsJobInUse[MAX_WS_SLOTS];
+SemaphoreHandle_t tgJobMutex = NULL;
+
+// Reactor Task & Zero-Stall Backpressure Pool
+#define REACTOR_STACK_BYTES 4096
+alignas(16) static StackType_t reactorTaskStack[REACTOR_STACK_BYTES / sizeof(StackType_t)];
+static StaticTask_t reactorTCB;
+static TaskHandle_t reactorHandle;
+
+static uint8_t reactorRelayBuf[REACTOR_BUF_SIZE];
+static uint8_t txStallPool[MAX_TX_STALL_BUFS][REACTOR_STALL_SIZE];
+static bool txStallInUse[MAX_TX_STALL_BUFS];
+static int reactorWakeFd = -1;
+
+struct RelayHandoffMsg {
+    int clientFd;
+    int upstreamFd;
+    bool isLongStream;
+    char host[36];
+};
+
+struct RelaySession {
+    int clientFd;
+    int upstreamFd;
+    uint32_t lastActivityMs;
+    uint32_t bytesUp;
+    uint32_t bytesDown;
+    int8_t stallIdx[2]; // [0]: client->upstream, [1]: upstream->client
+    uint16_t stallOff[2];
+    uint16_t stallLen[2];
+    bool isLongStream;
+    bool inUse;
+    char host[36];
+};
+static RelaySession relaySessions[MAX_RELAY_SESSIONS];
+volatile uint32_t reactorLruEvictions = 0;
+
+struct PendingAccept {
+    int fd;
+    uint32_t acceptMs;
+    bool inUse;
+};
+#define MAX_PENDING_ACCEPTS 2
+static PendingAccept pendingAccepts[MAX_PENDING_ACCEPTS];
 
 volatile uint32_t minStackFreeBytes = 8192;
 uint32_t csrfToken = 0;
@@ -126,8 +226,10 @@ struct HostCacheEntry {
     char key[40];
     uint8_t strat;
     uint8_t consecFails;
+    uint8_t slowCount;
     uint16_t okCount;
     uint16_t failCount;
+    uint16_t emaTtfbMs;
     bool useAltGfeIp;
     uint32_t lastUsedMs;
 };
@@ -135,15 +237,17 @@ struct HostCacheEntry {
 const int CACHE_SIZE = 64;
 HostCacheEntry hostCache[CACHE_SIZE];
 
-const uint32_t NVS_BLOB_MAGIC = 0xAD530008;
+const uint32_t NVS_BLOB_MAGIC = 0xAD530009;
 struct NvsSnapshot {
     uint32_t magic;
     int32_t forcedStrat;
     int32_t savedTgMode;
-    uint32_t gfeIp;
+    uint32_t gfeMediaIp;
+    uint32_t gfeWebIp;
     int32_t scores[NUM_STRATEGIES];
     bool savedDcUseWs[6];
     HostCacheEntry entries[CACHE_SIZE];
+    int32_t savedFakeTtl;
 };
 static NvsSnapshot nvsSnapBuf;
 
@@ -153,16 +257,27 @@ bool initialNvsSaved = false;
 unsigned long lastNvsSaveMs = 0;
 const unsigned long NVS_SAVE_INTERVAL_MS = 20UL * 60UL * 1000UL;
 
-IPAddress lastWorkingGfeIp(142, 251, 154, 4);
+IPAddress lastWorkingGfeMediaIp(142, 251, 154, 4);
+IPAddress lastWorkingGfeWebIp(142, 251, 154, 4);
+volatile int calibratedFakeTtl = 1;
 
-struct DnsEntry {
+struct SwrDnsEntry {
     char host[48];
     uint32_t ip;
-    uint32_t exp;
+    uint32_t expireMs;
+    uint32_t staleMs;
+    uint32_t lastUsedMs;
+    bool refreshQueued;
+    bool inUse;
 };
-static DnsEntry dnsCache[32];
-static int dnsNext = 0;
+static SwrDnsEntry swrDnsCache[SWR_DNS_CAPACITY];
+struct DnsRefreshReq {
+    char host[48];
+};
+static int dnsUdpFd = -1;
+static uint16_t dnsTxCounter = 0x1234;
 volatile uint32_t dnsCacheHits = 0;
+volatile uint32_t dnsSwrStaleHits = 0;
 
 const int LOG_LINES = 24;
 const int LOG_LINE_LEN = 112;
@@ -185,34 +300,11 @@ void logPrintf(const char* fmt, ...) {
 
     Serial.println(fullLine);
 
-    if (xSemaphoreTake(logMutex, 30 / portTICK_PERIOD_MS) == pdTRUE) {
+    if (logMutex && xSemaphoreTake(logMutex, 30 / portTICK_PERIOD_MS) == pdTRUE) {
         strncpy(logs[logIndex], fullLine, LOG_LINE_LEN - 1);
         logs[logIndex][LOG_LINE_LEN - 1] = '\0';
         logIndex = (logIndex + 1) % LOG_LINES;
         xSemaphoreGive(logMutex);
-    }
-}
-
-int acquireSlotIndex() {
-    int idx = -1;
-    if (xSemaphoreTake(slotMaskMutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (!slotInUse[i]) {
-                slotInUse[i] = true;
-                idx = i;
-                break;
-            }
-        }
-        xSemaphoreGive(slotMaskMutex);
-    }
-    return idx;
-}
-
-void releaseSlotIndex(int idx) {
-    if (idx < 0 || idx >= MAX_CLIENTS) return;
-    if (xSemaphoreTake(slotMaskMutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
-        slotInUse[idx] = false;
-        xSemaphoreGive(slotMaskMutex);
     }
 }
 
@@ -222,6 +314,12 @@ void applyCleanDns() {
     IP_ADDR4(&d2, 8, 8, 8, 8);
     dns_setserver(0, &d1);
     dns_setserver(1, &d2);
+}
+
+void setNonBlocking(int fd, bool nonBlocking) {
+    if (fd < 0) return;
+    int nb = nonBlocking ? 1 : 0;
+    ioctl(fd, FIONBIO, &nb);
 }
 
 void configureSocketTimeoutsAndKeepalive(int fd) {
@@ -237,29 +335,86 @@ void configureSocketTimeoutsAndKeepalive(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
 }
 
-void closeSocketAbort(WiFiClient& c) {
-    int fd = c.fd();
+void closeFdAbort(int& fd) {
     if (fd >= 0) {
         struct linger sl = { 1, 0 };
         setsockopt(fd, SOL_SOCKET, SO_LINGER, &sl, sizeof(sl));
+        close(fd);
+        fd = -1;
     }
-    c.stop();
 }
 
-void closeSocketGraceful(WiFiClient& c) {
-    int fd = c.fd();
+void closeFdFinQuick(int& fd) {
     if (fd >= 0) {
         shutdown(fd, SHUT_WR);
-        uint8_t drain[64];
-        unsigned long start = millis();
-        while (millis() - start < 150) {
-            int r = recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
-            if (r == 0) break;
-            if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
-            vTaskDelay(5 / portTICK_PERIOD_MS);
+        close(fd);
+        fd = -1;
+    }
+}
+
+void closeFdGracefulTask(int& fd) {
+    closeFdFinQuick(fd);
+}
+
+int createListenSocket(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return -1;
+    int flag = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(fd, 16) < 0) {
+        close(fd);
+        return -1;
+    }
+    setNonBlocking(fd, true);
+    return fd;
+}
+
+int connectTcpTimeout(const IPAddress& ip, uint16_t port, uint32_t timeoutMs) {
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return -1;
+    setNonBlocking(fd, true);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = (uint32_t)ip;
+
+    int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
+    if (rc < 0) {
+        if (errno != EINPROGRESS && errno != EALREADY) {
+            close(fd);
+            return -1;
+        }
+        fd_set wfd;
+        FD_ZERO(&wfd);
+        FD_SET(fd, &wfd);
+        struct timeval tv;
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        int sel = select(fd + 1, NULL, &wfd, NULL, &tv);
+        if (sel <= 0 || !FD_ISSET(fd, &wfd)) {
+            closeFdAbort(fd);
+            return -1;
+        }
+        int soErr = 0;
+        socklen_t errLen = sizeof(soErr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) < 0 || soErr != 0) {
+            closeFdAbort(fd);
+            return -1;
         }
     }
-    c.stop();
+    setNonBlocking(fd, false);
+    configureSocketTimeoutsAndKeepalive(fd);
+    return fd;
 }
 
 bool isPrivateOrReservedIp(const IPAddress& ip) {
@@ -301,35 +456,263 @@ bool isValidHostname(const char* h) {
     return (h[len - 1] != '-');
 }
 
-bool resolveHostSafe(const char* host, IPAddress& outIp) {
-    if (outIp.fromString(host)) return true;
+static size_t buildDnsQueryPacket(const char* host, uint8_t* outBuf, size_t maxLen, uint16_t txId) {
+    if (!host || maxLen < 64) return 0;
+    outBuf[0] = (uint8_t)(txId >> 8);
+    outBuf[1] = (uint8_t)(txId & 0xFF);
+    outBuf[2] = 0x01; // Std query, RD=1
+    outBuf[3] = 0x00;
+    outBuf[4] = 0x00; outBuf[5] = 0x01; // QDCOUNT = 1
+    outBuf[6] = 0x00; outBuf[7] = 0x00; // ANCOUNT = 0
+    outBuf[8] = 0x00; outBuf[9] = 0x00; // NSCOUNT = 0
+    outBuf[10] = 0x00; outBuf[11] = 0x00; // ARCOUNT = 0
 
+    size_t idx = 12;
+    const char* p = host;
+    while (*p) {
+        const char* dot = strchr(p, '.');
+        size_t labelLen = dot ? (size_t)(dot - p) : strlen(p);
+        if (labelLen == 0 || labelLen > 63 || idx + 1 + labelLen + 5 > maxLen) return 0;
+        outBuf[idx++] = (uint8_t)labelLen;
+        memcpy(outBuf + idx, p, labelLen);
+        idx += labelLen;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    outBuf[idx++] = 0x00; // root label
+    outBuf[idx++] = 0x00; outBuf[idx++] = 0x01; // QTYPE = 1 (A)
+    outBuf[idx++] = 0x00; outBuf[idx++] = 0x01; // QCLASS = 1 (IN)
+    return idx;
+}
+
+static bool skipDnsName(const uint8_t* buf, size_t len, size_t idx, size_t& nextIdx) {
+    int steps = 0;
+    size_t cur = idx;
+    while (cur < len) {
+        uint8_t l = buf[cur];
+        if (l == 0) {
+            nextIdx = cur + 1;
+            return true;
+        }
+        if ((l & 0xC0) == 0xC0) {
+            if (cur + 1 >= len) return false;
+            nextIdx = cur + 2;
+            return true;
+        }
+        if (l > 63 || ++steps > 64) return false;
+        cur += 1 + l;
+    }
+    return false;
+}
+
+static bool parseDnsResponsePacket(const uint8_t* buf, size_t len, uint16_t expectedTxId, IPAddress& outIp, uint32_t& outTtlSec) {
+    if (!buf || len < 12) return false;
+    uint16_t txId = ((uint16_t)buf[0] << 8) | buf[1];
+    if (txId != expectedTxId) return false;
+    uint16_t flags = ((uint16_t)buf[2] << 8) | buf[3];
+    if ((flags & 0x000F) != 0) return false;
+
+    uint16_t qdCount = ((uint16_t)buf[4] << 8) | buf[5];
+    uint16_t anCount = ((uint16_t)buf[6] << 8) | buf[7];
+    if (anCount == 0) return false;
+
+    size_t idx = 12;
+    for (uint16_t q = 0; q < qdCount; q++) {
+        if (!skipDnsName(buf, len, idx, idx)) return false;
+        idx += 4;
+        if (idx > len) return false;
+    }
+
+    for (uint16_t a = 0; a < anCount; a++) {
+        if (!skipDnsName(buf, len, idx, idx)) break;
+        if (idx + 10 > len) break;
+        uint16_t rType = ((uint16_t)buf[idx] << 8) | buf[idx + 1];
+        uint16_t rClass = ((uint16_t)buf[idx + 2] << 8) | buf[idx + 3];
+        uint32_t ttl = ((uint32_t)buf[idx + 4] << 24) | ((uint32_t)buf[idx + 5] << 16) |
+                       ((uint32_t)buf[idx + 6] << 8) | buf[idx + 7];
+        uint16_t rdLen = ((uint16_t)buf[idx + 8] << 8) | buf[idx + 9];
+        idx += 10;
+        if (idx + rdLen > len) break;
+
+        if (rType == 1 && rClass == 1 && rdLen == 4) {
+            outIp = IPAddress(buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]);
+            outTtlSec = (ttl > 0 && ttl <= 86400) ? ttl : 300;
+            return true;
+        }
+        idx += rdLen;
+    }
+    return false;
+}
+
+static void updateSwrDnsEntry(const char* host, const IPAddress& resIp, uint32_t ttlSec) {
+    if (!swrDnsMutex || xSemaphoreTake(swrDnsMutex, 40 / portTICK_PERIOD_MS) != pdTRUE) return;
     uint32_t now = millis();
-    if (xSemaphoreTake(dnsMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
-        for (auto& e : dnsCache) {
-            if (e.ip && (int32_t)(e.exp - now) > 0 && strncmp(e.host, host, 47) == 0) {
-                outIp = IPAddress(e.ip);
-                dnsCacheHits++;
-                xSemaphoreGive(dnsMutex);
+    int targetIdx = -1;
+    uint32_t oldestAge = 0;
+    for (int i = 0; i < SWR_DNS_CAPACITY; i++) {
+        if (!swrDnsCache[i].inUse) { targetIdx = i; break; }
+        if (strncmp(swrDnsCache[i].host, host, 47) == 0) { targetIdx = i; break; }
+        uint32_t age = now - swrDnsCache[i].lastUsedMs;
+        if (age >= oldestAge) {
+            oldestAge = age;
+            targetIdx = i;
+        }
+    }
+    if (targetIdx >= 0) {
+        strncpy(swrDnsCache[targetIdx].host, host, 47);
+        swrDnsCache[targetIdx].host[47] = '\0';
+        swrDnsCache[targetIdx].ip = (uint32_t)resIp;
+        swrDnsCache[targetIdx].expireMs = now + (ttlSec * 1000UL);
+        swrDnsCache[targetIdx].staleMs = now + max(ttlSec * 2000UL, 1800000UL);
+        swrDnsCache[targetIdx].lastUsedMs = now;
+        swrDnsCache[targetIdx].refreshQueued = false;
+        swrDnsCache[targetIdx].inUse = true;
+    }
+    xSemaphoreGive(swrDnsMutex);
+}
+
+static bool queryDnsUdpServer(const uint8_t* qBuf, size_t qLen, uint16_t txId, const char* srvIp, uint32_t timeoutMs, IPAddress& outIp, uint32_t& outTtlSec) {
+    struct sockaddr_in srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.sin_family = AF_INET;
+    srv.sin_port = htons(53);
+    srv.sin_addr.s_addr = inet_addr(srvIp);
+    if (sendto(dnsUdpFd, qBuf, qLen, 0, (struct sockaddr*)&srv, sizeof(srv)) <= 0) return false;
+
+    uint32_t startMs = millis();
+    while (millis() - startMs < timeoutMs) {
+        uint32_t rem = timeoutMs - (millis() - startMs);
+        fd_set rfd;
+        FD_ZERO(&rfd);
+        FD_SET(dnsUdpFd, &rfd);
+        struct timeval tv;
+        tv.tv_sec = rem / 1000;
+        tv.tv_usec = (rem % 1000) * 1000;
+        int sel = select(dnsUdpFd + 1, &rfd, NULL, NULL, &tv);
+        if (sel <= 0) break;
+
+        uint8_t respBuf[512];
+        while (true) {
+            int rLen = recv(dnsUdpFd, respBuf, sizeof(respBuf), MSG_DONTWAIT);
+            if (rLen <= 0) break;
+            if (rLen >= 12 && parseDnsResponsePacket(respBuf, (size_t)rLen, txId, outIp, outTtlSec)) {
                 return true;
             }
         }
-        xSemaphoreGive(dnsMutex);
     }
+    return false;
+}
 
-    // DNS-запрос lwIP выполняется ВНЕ мьютекса, чтобы не блокировать параллельные потоки
-    bool ok = (WiFi.hostByName(host, outIp) == 1);
-    if (ok) {
-        if (xSemaphoreTake(dnsMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
-            DnsEntry& e = dnsCache[dnsNext++ % 32];
-            strncpy(e.host, host, 47);
-            e.host[47] = '\0';
-            e.ip = (uint32_t)outIp;
-            e.exp = millis() + 120000UL;
-            xSemaphoreGive(dnsMutex);
+static bool queryDnsUdpRaw(const char* host, IPAddress& outIp, uint32_t& outTtlSec) {
+    if (!dnsIoMutex || xSemaphoreTake(dnsIoMutex, 600 / portTICK_PERIOD_MS) != pdTRUE) return false;
+
+    if (dnsUdpFd < 0) {
+        dnsUdpFd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (dnsUdpFd >= 0) {
+            int flag = 1;
+            setsockopt(dnsUdpFd, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag));
+            struct sockaddr_in locAddr;
+            memset(&locAddr, 0, sizeof(locAddr));
+            locAddr.sin_family = AF_INET;
+            locAddr.sin_port = htons(0);
+            locAddr.sin_addr.s_addr = INADDR_ANY;
+            bind(dnsUdpFd, (struct sockaddr*)&locAddr, sizeof(locAddr));
+            setNonBlocking(dnsUdpFd, true);
         }
     }
+
+    bool ok = false;
+    if (dnsUdpFd >= 0) {
+        uint8_t trash[128];
+        while (recv(dnsUdpFd, trash, sizeof(trash), MSG_DONTWAIT) > 0) {}
+
+        uint16_t txId = ++dnsTxCounter;
+        uint8_t qBuf[128];
+        size_t qLen = buildDnsQueryPacket(host, qBuf, sizeof(qBuf), txId);
+        if (qLen > 0) {
+            ok = queryDnsUdpServer(qBuf, qLen, txId, "1.1.1.1", 250, outIp, outTtlSec);
+            if (!ok) {
+                txId = ++dnsTxCounter;
+                qBuf[0] = (uint8_t)(txId >> 8);
+                qBuf[1] = (uint8_t)(txId & 0xFF);
+                ok = queryDnsUdpServer(qBuf, qLen, txId, "8.8.8.8", 350, outIp, outTtlSec);
+            }
+        }
+    }
+
+    xSemaphoreGive(dnsIoMutex);
+    if (ok) updateSwrDnsEntry(host, outIp, outTtlSec);
     return ok;
+}
+
+void refreshDnsEntryBackground(const char* host) {
+    if (!host || host[0] == '\0') return;
+    IPAddress resIp;
+    uint32_t ttlSec = 300;
+    if (!queryDnsUdpRaw(host, resIp, ttlSec)) {
+        if (swrDnsMutex && xSemaphoreTake(swrDnsMutex, 40 / portTICK_PERIOD_MS) == pdTRUE) {
+            for (int i = 0; i < SWR_DNS_CAPACITY; i++) {
+                if (swrDnsCache[i].inUse && strncmp(swrDnsCache[i].host, host, 47) == 0) {
+                    swrDnsCache[i].refreshQueued = false;
+                    break;
+                }
+            }
+            xSemaphoreGive(swrDnsMutex);
+        }
+    }
+}
+
+bool resolveHostSafeAsync(const char* host, IPAddress& outIp) {
+    if (!host || host[0] == '\0') return false;
+    if (outIp.fromString(host)) return true;
+
+    uint32_t now = millis();
+    bool isFresh = false;
+    bool isStale = false;
+    bool needQueueRefresh = false;
+
+    if (swrDnsMutex && xSemaphoreTake(swrDnsMutex, 40 / portTICK_PERIOD_MS) == pdTRUE) {
+        for (int i = 0; i < SWR_DNS_CAPACITY; i++) {
+            if (swrDnsCache[i].inUse && strncmp(swrDnsCache[i].host, host, 47) == 0) {
+                swrDnsCache[i].lastUsedMs = now;
+                outIp = IPAddress(swrDnsCache[i].ip);
+                if ((int32_t)(swrDnsCache[i].expireMs - now) > 0) {
+                    isFresh = true;
+                } else if ((int32_t)(swrDnsCache[i].staleMs - now) > 0) {
+                    isStale = true;
+                    if (!swrDnsCache[i].refreshQueued) {
+                        swrDnsCache[i].refreshQueued = true;
+                        needQueueRefresh = true;
+                    }
+                }
+                break;
+            }
+        }
+        xSemaphoreGive(swrDnsMutex);
+    }
+
+    if (isFresh) {
+        dnsCacheHits++;
+        return true;
+    }
+
+    if (isStale) {
+        if (needQueueRefresh && dnsRefreshQueue) {
+            DnsRefreshReq req;
+            strncpy(req.host, host, 47);
+            req.host[47] = '\0';
+            xQueueSend(dnsRefreshQueue, &req, 0);
+        }
+        dnsSwrStaleHits++;
+        return true;
+    }
+
+    uint32_t ttlSec = 300;
+    return queryDnsUdpRaw(host, outIp, ttlSec);
+}
+
+bool resolveHostSafe(const char* host, IPAddress& outIp) {
+    return resolveHostSafeAsync(host, outIp);
 }
 
 const char* BASE_PAC_DOMAINS[] = {
@@ -370,8 +753,26 @@ bool isGoogleFrontEndHost(const String& host) {
             hasDomainSuffix(host, "googleapis.com") ||
             hasDomainSuffix(host, "ytimg.com") ||
             hasDomainSuffix(host, "ggpht.com") ||
+            hasDomainSuffix(host, "googleusercontent.com") ||
             hasDomainSuffix(host, "youtu.be") ||
             host.equalsIgnoreCase("redirector.googlevideo.com"));
+}
+
+bool isGfeMediaHost(const String& host) {
+    return (hasDomainSuffix(host, "ytimg.com") ||
+            hasDomainSuffix(host, "ggpht.com") ||
+            hasDomainSuffix(host, "googleusercontent.com"));
+}
+
+IPAddress getGfeFallbackIp(const String& host) {
+    return isGfeMediaHost(host) ? lastWorkingGfeMediaIp : lastWorkingGfeWebIp;
+}
+
+void updateGfeFallbackIp(const String& host, const IPAddress& ip) {
+    if (isGfeMediaHost(host)) lastWorkingGfeMediaIp = ip;
+    else if (isGoogleFrontEndHost(host) && !host.equalsIgnoreCase("redirector.googlevideo.com")) {
+        lastWorkingGfeWebIp = ip;
+    }
 }
 
 String normalizeHostKey(const String& host) {
@@ -424,7 +825,9 @@ void saveCacheToNvs() {
     nvsSnapBuf.magic = NVS_BLOB_MAGIC;
     nvsSnapBuf.forcedStrat = forcedStrategy;
     nvsSnapBuf.savedTgMode = tgMode;
-    nvsSnapBuf.gfeIp = (uint32_t)lastWorkingGfeIp;
+    nvsSnapBuf.gfeMediaIp = (uint32_t)lastWorkingGfeMediaIp;
+    nvsSnapBuf.gfeWebIp = (uint32_t)lastWorkingGfeWebIp;
+    nvsSnapBuf.savedFakeTtl = calibratedFakeTtl;
     memcpy(nvsSnapBuf.scores, stratScore, sizeof(stratScore));
     for (int i = 0; i < 6; i++) nvsSnapBuf.savedDcUseWs[i] = dcUseWs[i];
     memcpy(nvsSnapBuf.entries, hostCache, sizeof(hostCache));
@@ -436,7 +839,7 @@ void saveCacheToNvs() {
 
     nvs_handle_t h;
     if (nvs_open("antidpi", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_blob(h, "snap_v8", &nvsSnapBuf, sizeof(NvsSnapshot));
+        nvs_set_blob(h, "snap_v9", &nvsSnapBuf, sizeof(NvsSnapshot));
         nvs_commit(h);
         nvs_close(h);
     }
@@ -446,10 +849,12 @@ void loadCacheFromNvs() {
     nvs_handle_t h;
     if (nvs_open("antidpi", NVS_READONLY, &h) == ESP_OK) {
         size_t sz = sizeof(NvsSnapshot);
-        if (nvs_get_blob(h, "snap_v8", &nvsSnapBuf, &sz) == ESP_OK && nvsSnapBuf.magic == NVS_BLOB_MAGIC) {
+        if (nvs_get_blob(h, "snap_v9", &nvsSnapBuf, &sz) == ESP_OK && nvsSnapBuf.magic == NVS_BLOB_MAGIC) {
             if (nvsSnapBuf.forcedStrat >= -1 && nvsSnapBuf.forcedStrat < NUM_STRATEGIES) forcedStrategy = nvsSnapBuf.forcedStrat;
             if (nvsSnapBuf.savedTgMode >= 0 && nvsSnapBuf.savedTgMode <= 2) tgMode = nvsSnapBuf.savedTgMode;
-            if (nvsSnapBuf.gfeIp != 0 && !isPrivateOrReservedIp(IPAddress(nvsSnapBuf.gfeIp))) lastWorkingGfeIp = IPAddress(nvsSnapBuf.gfeIp);
+            if (nvsSnapBuf.gfeMediaIp != 0 && !isPrivateOrReservedIp(IPAddress(nvsSnapBuf.gfeMediaIp))) lastWorkingGfeMediaIp = IPAddress(nvsSnapBuf.gfeMediaIp);
+            if (nvsSnapBuf.gfeWebIp != 0 && !isPrivateOrReservedIp(IPAddress(nvsSnapBuf.gfeWebIp))) lastWorkingGfeWebIp = IPAddress(nvsSnapBuf.gfeWebIp);
+            if (nvsSnapBuf.savedFakeTtl >= 1 && nvsSnapBuf.savedFakeTtl <= 3) calibratedFakeTtl = nvsSnapBuf.savedFakeTtl;
             memcpy(stratScore, nvsSnapBuf.scores, sizeof(stratScore));
             for (int i = 0; i < 6; i++) dcUseWs[i] = nvsSnapBuf.savedDcUseWs[i];
             memcpy(hostCache, nvsSnapBuf.entries, sizeof(hostCache));
@@ -457,6 +862,7 @@ void loadCacheFromNvs() {
             for (int i = 0; i < CACHE_SIZE; i++) {
                 hostCache[i].lastUsedMs = now;
                 hostCache[i].consecFails = 0;
+                hostCache[i].slowCount = 0;
                 hostCache[i].useAltGfeIp = false;
             }
             rebuildAutoOrder();
@@ -476,8 +882,6 @@ uint8_t getHostStrategy(const String& host, bool& useAltIp) {
     bool isThumbOrApi   = key.endsWith("ytimg.com") || key.endsWith("ggpht.com") || key.endsWith("youtube.com") || key.endsWith("googleapis.com") || key.endsWith("googleusercontent.com");
 
     if (forcedStrategy >= 0 && forcedStrategy < NUM_STRATEGIES) {
-        // Защита превью и API: даже при ручном форсе S4 картинки остаются на сверхбыстром S3,
-        // чтобы не ломаться на Anycast-маршрутах Google Front End!
         if (forcedStrategy == 4 && isThumbOrApi) return 3;
         return (uint8_t)forcedStrategy;
     }
@@ -488,19 +892,21 @@ uint8_t getHostStrategy(const String& host, bool& useAltIp) {
     if (xSemaphoreTake(cacheMutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
         res = defaultStrat;
         int freeIdx = -1, oldestIdx = 0;
-        uint32_t oldestTime = 0xFFFFFFFF;
+        uint32_t oldestAge = 0;
+        uint32_t now = millis();
 
         for (int i = 0; i < CACHE_SIZE; i++) {
             if (hostCache[i].key[0] != '\0' && strncmp(hostCache[i].key, key.c_str(), 39) == 0) {
-                hostCache[i].lastUsedMs = millis();
+                hostCache[i].lastUsedMs = now;
                 res = hostCache[i].strat;
                 useAltIp = hostCache[i].useAltGfeIp;
                 xSemaphoreGive(cacheMutex);
                 return res;
             }
             if (hostCache[i].key[0] == '\0' && freeIdx < 0) freeIdx = i;
-            if (hostCache[i].lastUsedMs < oldestTime) {
-                oldestTime = hostCache[i].lastUsedMs;
+            uint32_t age = now - hostCache[i].lastUsedMs;
+            if (age >= oldestAge) {
+                oldestAge = age;
                 oldestIdx = i;
             }
         }
@@ -510,10 +916,12 @@ uint8_t getHostStrategy(const String& host, bool& useAltIp) {
         hostCache[targetIdx].key[39] = '\0';
         hostCache[targetIdx].strat = defaultStrat;
         hostCache[targetIdx].consecFails = 0;
+        hostCache[targetIdx].slowCount = 0;
         hostCache[targetIdx].okCount = 0;
         hostCache[targetIdx].failCount = 0;
+        hostCache[targetIdx].emaTtfbMs = 0;
         hostCache[targetIdx].useAltGfeIp = false;
-        hostCache[targetIdx].lastUsedMs = millis();
+        hostCache[targetIdx].lastUsedMs = now;
         res = hostCache[targetIdx].strat;
         xSemaphoreGive(cacheMutex);
     }
@@ -540,20 +948,25 @@ uint8_t reportHostFailure(const String& host, uint8_t usedStrat, bool& useAltIp)
     if (isExcludedHost(host) || forcedStrategy >= 0) return nextStrat;
 
     String key = normalizeHostKey(host);
+    bool isThumbOrApi = key.endsWith("ytimg.com") || key.endsWith("ggpht.com") || key.endsWith("youtube.com") || key.endsWith("googleapis.com") || key.endsWith("googleusercontent.com");
+    bool isVideoCluster = key.endsWith(".googlevideo.com") || (key == "googlevideo.com");
+
     if (xSemaphoreTake(cacheMutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
         for (int i = 0; i < CACHE_SIZE; i++) {
             if (hostCache[i].key[0] != '\0' && strncmp(hostCache[i].key, key.c_str(), 39) == 0) {
                 hostCache[i].failCount++;
                 hostCache[i].consecFails++;
+                hostCache[i].slowCount = 0;
 
                 if (isGoogleFrontEndHost(host) && !hostCache[i].useAltGfeIp) {
                     hostCache[i].useAltGfeIp = true;
                     hostCache[i].consecFails = 0;
                     useAltIp = true;
-                    hostCache[i].strat = autoOrder[0];
-                    nextStrat = autoOrder[0];
+                    uint8_t keepStrat = isThumbOrApi ? 3 : autoOrder[0];
+                    hostCache[i].strat = keepStrat;
+                    nextStrat = keepStrat;
                     xSemaphoreGive(cacheMutex);
-                    logPrintf("[GFE-FAILOVER] %s -> %s", key.c_str(), lastWorkingGfeIp.toString().c_str());
+                    logPrintf("[GFE-FAILOVER] %s -> %s", key.c_str(), getGfeFallbackIp(host).toString().c_str());
                     return nextStrat;
                 }
 
@@ -565,7 +978,20 @@ uint8_t reportHostFailure(const String& host, uint8_t usedStrat, bool& useAltIp)
                 }
 
                 hostCache[i].consecFails = 0;
-                if (usedStrat < NUM_STRATEGIES && stratScore[usedStrat] > -50 && !key.endsWith(".googlevideo.com")) {
+                if (usedStrat == 4 && isVideoCluster && calibratedFakeTtl < 3) {
+                    int prevTtl = calibratedFakeTtl;
+                    calibratedFakeTtl++;
+                    nvsDirty = true;
+                    // Повторяем S4 с новым calibratedFakeTtl прежде чем уходить на другую стратегию
+                    nextStrat = 4;
+                    hostCache[i].strat = 4;
+                    useAltIp = hostCache[i].useAltGfeIp;
+                    xSemaphoreGive(cacheMutex);
+                    logPrintf("[FAKE-TTL CALIB] %s TTL %d -> %d (retry S4)", key.c_str(), prevTtl, calibratedFakeTtl);
+                    return nextStrat;
+                }
+
+                if (usedStrat < NUM_STRATEGIES && stratScore[usedStrat] > -50 && !isVideoCluster) {
                     stratScore[usedStrat] -= 1;
                     rebuildAutoOrder();
                 }
@@ -578,6 +1004,7 @@ uint8_t reportHostFailure(const String& host, uint8_t usedStrat, bool& useAltIp)
                     }
                 }
                 nextStrat = autoOrder[nextPos];
+                if (isThumbOrApi && nextStrat == 4) nextStrat = 3;
                 hostCache[i].strat = nextStrat;
                 useAltIp = hostCache[i].useAltGfeIp;
                 xSemaphoreGive(cacheMutex);
@@ -597,24 +1024,44 @@ void reportHostSuccess(const String& host, uint8_t usedStrat, const IPAddress& c
     }
 
     String key = normalizeHostKey(host);
+    bool triggerDegrade = false;
+    bool dummyAlt = false;
+
     if (xSemaphoreTake(cacheMutex, 50 / portTICK_PERIOD_MS) == pdTRUE) {
         if (usedStrat < NUM_STRATEGIES && stratScore[usedStrat] < 500) {
             stratScore[usedStrat] += 1;
             rebuildAutoOrder();
         }
-        if (isGoogleFrontEndHost(host) && !host.equalsIgnoreCase("redirector.googlevideo.com")) {
-            lastWorkingGfeIp = connectedIp;
-        }
+        updateGfeFallbackIp(host, connectedIp);
         for (int i = 0; i < CACHE_SIZE; i++) {
             if (hostCache[i].key[0] != '\0' && strncmp(hostCache[i].key, key.c_str(), 39) == 0) {
                 if (hostCache[i].okCount == 0 || hostCache[i].consecFails > 0) nvsDirty = true;
                 hostCache[i].consecFails = 0;
                 hostCache[i].okCount++;
                 hostCache[i].useAltGfeIp = false;
+                uint16_t curTtfb = (uint16_t)min(ttfbMs, 65000UL);
+                hostCache[i].emaTtfbMs = (hostCache[i].emaTtfbMs == 0) ? curTtfb
+                                         : (uint16_t)((hostCache[i].emaTtfbMs * 3 + curTtfb) / 4);
+
+                uint32_t degradeThresh = (usedStrat == 4) ? 2500UL : 1800UL;
+                if (ttfbMs > degradeThresh && forcedStrategy < 0 && !isGfeMediaHost(host)) {
+                    hostCache[i].slowCount++;
+                    if (hostCache[i].slowCount >= 3) {
+                        hostCache[i].slowCount = 0;
+                        triggerDegrade = true;
+                    }
+                } else {
+                    hostCache[i].slowCount = 0;
+                }
                 break;
             }
         }
         xSemaphoreGive(cacheMutex);
+    }
+
+    if (triggerDegrade) {
+        logPrintf("[TTFB DEGRADE] %s (%lums) -> rotate", key.c_str(), ttfbMs);
+        reportHostFailure(host, usedStrat, dummyAlt);
     }
 }
 
@@ -738,7 +1185,7 @@ bool executeClientHelloBypass(int sockFd, const uint8_t* buffer, size_t len, uin
     size_t cut2 = (size_t)(sniOff + relMid);
     size_t pos1 = 6;
 
-    if (cut1 <= pos1 || cut2 <= cut1 || cut2 + 1 >= len || len > STREAM_BUF_SIZE - 16) {
+    if (cut1 <= pos1 || cut2 <= cut1 || cut2 + 1 >= len || len > BYPASS_BUF_SIZE - 16) {
         return sendAll(sockFd, buffer, len, 0);
     }
 
@@ -748,15 +1195,27 @@ bool executeClientHelloBypass(int sockFd, const uint8_t* buffer, size_t len, uin
         size_t p2Len = cut2 - cut1;
         size_t p3Len = len - cut2;
 
-        static uint8_t bypassBuf[STREAM_BUF_SIZE];
-        static SemaphoreHandle_t bypassMutex = NULL;
-        if (!bypassMutex) bypassMutex = xSemaphoreCreateMutex();
+        static uint8_t bypassPool[2][BYPASS_BUF_SIZE];
+        static bool bypassInUse[2] = { false, false };
+        static SemaphoreHandle_t bypassPoolMutex = NULL;
+        if (!bypassPoolMutex) bypassPoolMutex = xSemaphoreCreateMutex();
 
-        if (xSemaphoreTake(bypassMutex, 200 / portTICK_PERIOD_MS) != pdTRUE) {
+        int bSlot = -1;
+        if (bypassPoolMutex && xSemaphoreTake(bypassPoolMutex, 10 / portTICK_PERIOD_MS) == pdTRUE) {
+            for (int i = 0; i < 2; i++) {
+                if (!bypassInUse[i]) {
+                    bypassInUse[i] = true;
+                    bSlot = i;
+                    break;
+                }
+            }
+            xSemaphoreGive(bypassPoolMutex);
+        }
+        if (bSlot < 0) {
             return sendAll(sockFd, buffer, len, 0);
         }
 
-        uint8_t* outBuf = bypassBuf;
+        uint8_t* outBuf = bypassPool[bSlot];
 
         outBuf[0] = 0x16; outBuf[1] = buffer[1]; outBuf[2] = buffer[2];
         outBuf[3] = (p1Len >> 8) & 0xFF; outBuf[4] = p1Len & 0xFF;
@@ -787,7 +1246,12 @@ bool executeClientHelloBypass(int sockFd, const uint8_t* buffer, size_t len, uin
             vTaskDelay(3 / portTICK_PERIOD_MS);
             ok = ok && sendAll(sockFd, outBuf + r3, 5 + p3Len, 0);
         }
-        xSemaphoreGive(bypassMutex);
+        if (bypassPoolMutex && xSemaphoreTake(bypassPoolMutex, 20 / portTICK_PERIOD_MS) == pdTRUE) {
+            bypassInUse[bSlot] = false;
+            xSemaphoreGive(bypassPoolMutex);
+        } else {
+            bypassInUse[bSlot] = false;
+        }
     } else if (strat == 2) {
         ok = sendAll(sockFd, buffer, pos1, 0);
         vTaskDelay(3 / portTICK_PERIOD_MS);
@@ -797,7 +1261,8 @@ bool executeClientHelloBypass(int sockFd, const uint8_t* buffer, size_t len, uin
         vTaskDelay(3 / portTICK_PERIOD_MS);
         ok = ok && sendAll(sockFd, buffer + cut2, len - cut2, 0);
     } else if (strat == 4) {
-        int ttlLow = 1, ttlNorm = 64;
+        int ttlLow = (calibratedFakeTtl >= 1 && calibratedFakeTtl <= 3) ? calibratedFakeTtl : 1;
+        int ttlNorm = 64;
         // 1. Голова (0..cut1) с TTL=1 (умирает на домашнем роутере, сбивая трекер ТСПУ)
         setsockopt(sockFd, IPPROTO_IP, IP_TTL, &ttlLow, sizeof(ttlLow));
         ok = sendAll(sockFd, buffer, cut1, 0);
@@ -1081,94 +1546,181 @@ bool sendWsBinaryFrame(mbedtls_ssl_context* ssl, uint8_t* payload, size_t len) {
     return sslWriteAll(ssl, payload, len);
 }
 
-bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBuf, size_t replayLen, uint8_t* streamBuf) {
-    // Шлюз 149.154.167.220 обслуживает европейские DC2 и DC4 (kws1/kws3 дают 302 Redirect)
-    if (dcId == 1 || dcId == 3) {
+static mbedtls_ssl_session savedDcSession[6];
+static bool dcSessionValid[6] = { false };
+
+static void freeAllDcSessionsSafe() {
+    if (tlsHandshakeMutex && xSemaphoreTake(tlsHandshakeMutex, 200 / portTICK_PERIOD_MS) == pdTRUE) {
+        for (int i = 0; i < 6; i++) {
+            if (dcSessionValid[i]) {
+                mbedtls_ssl_session_free(&savedDcSession[i]);
+                mbedtls_ssl_session_init(&savedDcSession[i]);
+                dcSessionValid[i] = false;
+            }
+        }
+        xSemaphoreGive(tlsHandshakeMutex);
+    }
+}
+
+bool enqueueTelegramWsJob(int clientFd, int dcId, const uint8_t* replayBuf, size_t replayLen) {
+    if (!tgWsQueue || !tgJobMutex || replayLen < 64 || replayLen > TG_WS_REPLAY_MAX) return false;
+    if (dcId == 1 || dcId == 3) return false;
+
+    __atomic_add_fetch(&wsWaitingCount, 1, __ATOMIC_RELAXED);
+    BaseType_t gotSlot = xSemaphoreTake(wsSlots, 350 / portTICK_PERIOD_MS);
+    __atomic_sub_fetch(&wsWaitingCount, 1, __ATOMIC_RELAXED);
+    if (gotSlot != pdTRUE) {
+        logPrintf("[TG-WS] Skip DC%d: all %d WS slots busy", dcId, MAX_WS_SLOTS);
         return false;
     }
 
-    if (xSemaphoreTake(wsSlots, 0) != pdTRUE) {
-        wsWaitingCount++;
-        bool acquired = (xSemaphoreTake(wsSlots, 3000 / portTICK_PERIOD_MS) == pdTRUE);
-        wsWaitingCount--;
-        if (!acquired) {
-            logPrintf("[TG-WS] Skip DC%d: all %d WS slots busy", dcId, MAX_WS_SLOTS);
-            return false;
+    int jobIdx = -1;
+    if (xSemaphoreTake(tgJobMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
+        for (int i = 0; i < MAX_WS_SLOTS; i++) {
+            if (!tgWsJobInUse[i]) {
+                tgWsJobInUse[i] = true;
+                tgWsJobs[i].clientFd = clientFd;
+                tgWsJobs[i].dcId = dcId;
+                tgWsJobs[i].replayLen = replayLen;
+                memcpy(tgWsJobs[i].replayBuf, replayBuf, replayLen);
+                jobIdx = i;
+                break;
+            }
         }
+        xSemaphoreGive(tgJobMutex);
+    }
+
+    if (jobIdx < 0) {
+        xSemaphoreGive(wsSlots);
+        return false;
+    }
+
+    if (xQueueSend(tgWsQueue, &jobIdx, 100 / portTICK_PERIOD_MS) != pdTRUE) {
+        if (xSemaphoreTake(tgJobMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
+            tgWsJobInUse[jobIdx] = false;
+            xSemaphoreGive(tgJobMutex);
+        }
+        xSemaphoreGive(wsSlots);
+        return false;
+    }
+    return true;
+}
+
+bool runTelegramWsBridge(int clientFd, int dcId, uint8_t* replayBuf, size_t replayLen, uint8_t* streamBuf) {
+    if (clientFd < 0 || dcId == 1 || dcId == 3) {
+        return false;
     }
 
     size_t maxBlk = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     if (ESP.getFreeHeap() < 25000 || maxBlk < 14000) {
         logPrintf("[TG-WS] Skip DC%d: low SRAM (free=%uB maxblk=%uB)",
                   dcId, (unsigned)ESP.getFreeHeap(), (unsigned)maxBlk);
-        xSemaphoreGive(wsSlots);
         return false;
     }
 
     char wsHost[36];
     snprintf(wsHost, sizeof(wsHost), "kws%d.web.telegram.org", dcId);
 
-    IPAddress wsIp = (dcId == 5) ? IPAddress(91, 108, 56, 130) : IPAddress(149, 154, 167, 220);
-    WiFiClient wsTcp;
-    bool tcpConnected = wsTcp.connect(wsIp, 443, 1800);
-    if (!tcpConnected && dcId == 5) {
-        closeSocketAbort(wsTcp);
-        wsIp = IPAddress(149, 154, 167, 220);
-        tcpConnected = wsTcp.connect(wsIp, 443, 1500);
+    IPAddress wsIp;
+    if (!resolveHostSafe(wsHost, wsIp) || isPrivateOrReservedIp(wsIp)) {
+        wsIp = (dcId == 5) ? IPAddress(91, 108, 56, 130) : IPAddress(149, 154, 167, 220);
+    }
+    int wsFd = connectTcpTimeout(wsIp, 443, 1500);
+    if (wsFd < 0) {
+        IPAddress fallbackIp = (dcId == 5) ? IPAddress(91, 108, 56, 130) : IPAddress(149, 154, 167, 220);
+        if (wsIp != fallbackIp) {
+            wsIp = fallbackIp;
+            wsFd = connectTcpTimeout(wsIp, 443, 1200);
+        } else if (dcId == 5) {
+            wsIp = IPAddress(149, 154, 167, 220);
+            wsFd = connectTcpTimeout(wsIp, 443, 1200);
+        }
     }
 
-    if (!tcpConnected) {
+    if (wsFd < 0) {
         logPrintf("[TG-WS] TCP fail %s (%s)", wsHost, wsIp.toString().c_str());
-        xSemaphoreGive(wsSlots);
         return false;
     }
-
-    int wsFd = wsTcp.fd();
-    configureSocketTimeoutsAndKeepalive(wsFd);
 
     int wsTlsIdx = -1;
     WsTlsBundle* tls = acquireWsTlsBundle(&wsTlsIdx);
     if (!tls) {
-        closeSocketAbort(wsTcp);
-        xSemaphoreGive(wsSlots);
+        closeFdAbort(wsFd);
         return false;
     }
 
     bool handshakeOk = false;
     bool dummyAlt = false;
     uint8_t strat = getHostStrategy(String(wsHost), dummyAlt);
-    TlsBioContext bioCtx = { wsFd, strat, false, wsHost, wsIp };
-
     int hsRet = 0;
-    if (xSemaphoreTake(tlsHandshakeMutex, 8000 / portTICK_PERIOD_MS) == pdTRUE) {
-        if (mbedtls_ctr_drbg_seed(&tls->ctr_drbg, mbedtls_entropy_func, &tls->entropy, NULL, 0) == 0 &&
-            mbedtls_ssl_config_defaults(&tls->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) == 0) {
 
-            mbedtls_ssl_conf_authmode(&tls->conf, MBEDTLS_SSL_VERIFY_NONE);
-            mbedtls_ssl_conf_rng(&tls->conf, mbedtls_ctr_drbg_random, &tls->ctr_drbg);
-
-            if (mbedtls_ssl_setup(&tls->ssl, &tls->conf) == 0 &&
-                mbedtls_ssl_set_hostname(&tls->ssl, wsHost) == 0) {
-
-                mbedtls_ssl_set_bio(&tls->ssl, &bioCtx, mbedtlsFragmentedSend, mbedtlsCustomRecv, NULL);
-
-                unsigned long hsStart = millis();
-                while ((hsRet = mbedtls_ssl_handshake(&tls->ssl)) != 0) {
-                    if (hsRet != MBEDTLS_ERR_SSL_WANT_READ && hsRet != MBEDTLS_ERR_SSL_WANT_WRITE) break;
-                    if (millis() - hsStart > 6000) break;
-                    vTaskDelay(2 / portTICK_PERIOD_MS);
-                }
-                if (hsRet == 0) handshakeOk = true;
+    for (int attempt = 0; attempt < 2 && !handshakeOk; attempt++) {
+        if (attempt > 0) {
+            releaseWsTlsBundle(wsTlsIdx);
+            closeFdAbort(wsFd);
+            wsFd = connectTcpTimeout(wsIp, 443, 1200);
+            if (wsFd < 0) return false;
+            tls = acquireWsTlsBundle(&wsTlsIdx);
+            if (!tls) {
+                closeFdAbort(wsFd);
+                return false;
             }
         }
-        xSemaphoreGive(tlsHandshakeMutex);
+
+        TlsBioContext bioCtx = { wsFd, strat, false, wsHost, wsIp };
+        bool usedCachedSession = false;
+
+        if (xSemaphoreTake(tlsHandshakeMutex, 3500 / portTICK_PERIOD_MS) == pdTRUE) {
+            if (mbedtls_ctr_drbg_seed(&tls->ctr_drbg, mbedtls_entropy_func, &tls->entropy, NULL, 0) == 0 &&
+                mbedtls_ssl_config_defaults(&tls->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) == 0) {
+
+                mbedtls_ssl_conf_authmode(&tls->conf, MBEDTLS_SSL_VERIFY_NONE);
+                mbedtls_ssl_conf_rng(&tls->conf, mbedtls_ctr_drbg_random, &tls->ctr_drbg);
+
+                if (mbedtls_ssl_setup(&tls->ssl, &tls->conf) == 0 &&
+                    mbedtls_ssl_set_hostname(&tls->ssl, wsHost) == 0) {
+
+                    mbedtls_ssl_set_bio(&tls->ssl, &bioCtx, mbedtlsFragmentedSend, mbedtlsCustomRecv, NULL);
+
+                    if (dcId >= 1 && dcId <= 5 && dcSessionValid[dcId]) {
+                        mbedtls_ssl_set_session(&tls->ssl, &savedDcSession[dcId]);
+                        usedCachedSession = true;
+                    }
+
+                    unsigned long hsStart = millis();
+                    while ((hsRet = mbedtls_ssl_handshake(&tls->ssl)) != 0) {
+                        if (hsRet != MBEDTLS_ERR_SSL_WANT_READ && hsRet != MBEDTLS_ERR_SSL_WANT_WRITE) break;
+                        if (millis() - hsStart > 2500) break;
+                        vTaskDelay(2 / portTICK_PERIOD_MS);
+                    }
+                    if (hsRet == 0) {
+                        handshakeOk = true;
+                        if (dcId >= 1 && dcId <= 5) {
+                            if (dcSessionValid[dcId]) {
+                                mbedtls_ssl_session_free(&savedDcSession[dcId]);
+                                mbedtls_ssl_session_init(&savedDcSession[dcId]);
+                                dcSessionValid[dcId] = false;
+                            }
+                            if (mbedtls_ssl_get_session(&tls->ssl, &savedDcSession[dcId]) == 0) {
+                                dcSessionValid[dcId] = true;
+                            }
+                        }
+                    } else if (usedCachedSession && dcId >= 1 && dcId <= 5) {
+                        mbedtls_ssl_session_free(&savedDcSession[dcId]);
+                        mbedtls_ssl_session_init(&savedDcSession[dcId]);
+                        dcSessionValid[dcId] = false;
+                    }
+                }
+            }
+            xSemaphoreGive(tlsHandshakeMutex);
+        }
+        if (!usedCachedSession) break;
     }
 
     if (!handshakeOk) {
         logPrintf("[TG-WS] TLS fail %s (%s) err=-0x%04X", wsHost, wsIp.toString().c_str(), -hsRet);
         releaseWsTlsBundle(wsTlsIdx);
-        closeSocketAbort(wsTcp);
-        xSemaphoreGive(wsSlots);
+        closeFdAbort(wsFd);
         return false;
     }
 
@@ -1206,14 +1758,13 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
 
     bool replayOk = false;
     if (wsUpgraded && replayLen >= 64) {
-        replayOk = sendWsBinaryFrame(&tls->ssl, (uint8_t*)replayBuf, replayLen);
+        replayOk = sendWsBinaryFrame(&tls->ssl, replayBuf, replayLen);
     }
 
     if (!replayOk) {
         logPrintf("[TG-WS] Upgrade fail %s (%s)", wsHost, wsIp.toString().c_str());
         releaseWsTlsBundle(wsTlsIdx);
-        closeSocketAbort(wsTcp);
-        xSemaphoreGive(wsSlots);
+        closeFdAbort(wsFd);
         return false;
     }
 
@@ -1222,20 +1773,17 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
         nvsDirty = true;
     }
 
-    int clientFd = client.fd();
     uint8_t* rawReadBuf = streamBuf;
     size_t totalClientPayload = replayLen;
     size_t totalServerPayload = 0;
 
     while (true) {
-        int extra = recv(clientFd, rawReadBuf, STREAM_BUF_SIZE, MSG_DONTWAIT);
+        int extra = recv(clientFd, rawReadBuf, TG_WS_BUF_SIZE, MSG_DONTWAIT);
         if (extra <= 0) break;
         totalClientPayload += (size_t)extra;
         if (!sendWsBinaryFrame(&tls->ssl, rawReadBuf, (size_t)extra)) {
             releaseWsTlsBundle(wsTlsIdx);
-            closeSocketAbort(wsTcp);
-            closeSocketAbort(client);
-            xSemaphoreGive(wsSlots);
+            closeFdAbort(wsFd);
             return false;
         }
     }
@@ -1244,7 +1792,7 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
 
     unsigned long lastActMs = millis();
 
-    while (client.connected() && wsTcp.connected()) {
+    while (clientFd >= 0 && wsFd >= 0) {
         bool hasSslPending = (mbedtls_ssl_get_bytes_avail(&tls->ssl) > 0);
         fd_set rfd;
         FD_ZERO(&rfd);
@@ -1256,11 +1804,9 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
         int sel = select(maxFd, &rfd, NULL, NULL, &tv);
         if (sel == 0 && !hasSslPending) {
             unsigned long idleMs = millis() - lastActMs;
-            // Короткие проверочные соединения (105B, 153B, 233B)
             bool isSmallProbe = (totalClientPayload <= 300 && totalServerPayload <= 600);
 
             if (wsWaitingCount > 0) {
-                // Если в очереди ждёт новый запрос: пробы уступают через 1.5 с, а отработавшие сессии — через 5 с тишины
                 if ((isSmallProbe && idleMs > 1500UL) || idleMs > 5000UL) break;
             }
             uint32_t idleLimit = isSmallProbe ? 4000UL : ((uxSemaphoreGetCount(wsSlots) == 0) ? 25000UL : 45000UL);
@@ -1270,7 +1816,7 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
         if (sel < 0) break;
 
         if (FD_ISSET(clientFd, &rfd)) {
-            int n = recv(clientFd, rawReadBuf, STREAM_BUF_SIZE, 0);
+            int n = recv(clientFd, rawReadBuf, TG_WS_BUF_SIZE, 0);
             if (n <= 0) break;
             lastActMs = millis();
             totalClientPayload += (size_t)n;
@@ -1295,7 +1841,7 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
                 if (!sslReadExact(&tls->ssl, wsFd, ext, 8, 3000)) break;
                 payloadLen = ((size_t)ext[4] << 24) | ((size_t)ext[5] << 16) | ((size_t)ext[6] << 8) | ext[7];
             }
-            if (payloadLen > 16777216) break; // Защита от мусора/битых заголовков (16 МБ)
+            if (payloadLen > 16777216) break;
 
             uint8_t mask[4] = {0, 0, 0, 0};
             if (masked && !sslReadExact(&tls->ssl, wsFd, mask, 4, 3000)) break;
@@ -1306,7 +1852,7 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
             size_t maskIdx = 0;
             bool transferOk = true;
             while (rem > 0) {
-                size_t chunk = (rem > STREAM_BUF_SIZE) ? STREAM_BUF_SIZE : rem;
+                size_t chunk = (rem > TG_WS_BUF_SIZE) ? TG_WS_BUF_SIZE : rem;
                 if (!sslReadExact(&tls->ssl, wsFd, streamBuf, chunk, 10000)) {
                     transferOk = false;
                     break;
@@ -1334,37 +1880,89 @@ bool runTelegramWsFallback(WiFiClient& client, int dcId, const uint8_t* replayBu
 
     mbedtls_ssl_close_notify(&tls->ssl);
     releaseWsTlsBundle(wsTlsIdx);
-    closeSocketAbort(wsTcp);
-    closeSocketGraceful(client);
-    xSemaphoreGive(wsSlots);
+    closeFdAbort(wsFd);
     return true;
 }
 
-void runSocks5Session(WiFiClient& client, int slotIdx) {
-    int clientFd = client.fd();
+void tgWsWorkerTask(void* param) {
+    int myWsSlot = (int)(intptr_t)param;
+    while (true) {
+        int jobIdx = -1;
+        if (xQueueReceive(tgWsQueue, &jobIdx, portMAX_DELAY) == pdTRUE) {
+            if (jobIdx >= 0 && jobIdx < MAX_WS_SLOTS) {
+                int clientFd = tgWsJobs[jobIdx].clientFd;
+                int dcId = tgWsJobs[jobIdx].dcId;
+                size_t replayLen = tgWsJobs[jobIdx].replayLen;
+
+                __atomic_add_fetch(&activeWsCount, 1, __ATOMIC_RELAXED);
+                bool ok = runTelegramWsBridge(clientFd, dcId, tgWsJobs[jobIdx].replayBuf, replayLen, tgWsStreamBuffers[myWsSlot]);
+                __atomic_sub_fetch(&activeWsCount, 1, __ATOMIC_RELAXED);
+
+                if (ok) closeFdGracefulTask(clientFd);
+                else closeFdAbort(clientFd);
+
+                if (xSemaphoreTake(tgJobMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
+                    tgWsJobInUse[jobIdx] = false;
+                    xSemaphoreGive(tgJobMutex);
+                }
+                xSemaphoreGive(wsSlots);
+            }
+
+            uint32_t watermark = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+            if (watermark < minStackFreeBytes) {
+                minStackFreeBytes = watermark;
+                if (watermark < 512) {
+                    logPrintf("[WARN] Low TG WS stack: %u bytes", (unsigned)watermark);
+                }
+            }
+        }
+    }
+}
+
+bool reactorEnqueueHandoff(int clientFd, int upstreamFd, bool isLongStream, const char* host) {
+    if (!reactorAddQueue || clientFd < 0 || upstreamFd < 0) return false;
+    setNonBlocking(clientFd, true);
+    setNonBlocking(upstreamFd, true);
+    RelayHandoffMsg msg;
+    msg.clientFd = clientFd;
+    msg.upstreamFd = upstreamFd;
+    msg.isLongStream = isLongStream;
+    strncpy(msg.host, host ? host : "-", sizeof(msg.host) - 1);
+    msg.host[sizeof(msg.host) - 1] = '\0';
+    if (xQueueSend(reactorAddQueue, &msg, 40 / portTICK_PERIOD_MS) == pdTRUE) {
+        if (reactorWakeFd >= 0) {
+            uint64_t one = 1;
+            write(reactorWakeFd, &one, sizeof(one));
+        }
+        return true;
+    }
+    return false;
+}
+
+bool runSocks5Session(int& clientFd, int slotIdx) {
     uint8_t* streamBuf = streamPool[slotIdx];
     uint8_t* replayBuf = helloPool[slotIdx];
 
     uint8_t hdr[2];
     if (!recvExactFd(clientFd, hdr, 2) || hdr[0] != 0x05) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
     uint8_t nmethods = hdr[1];
     if (nmethods > 64 || (nmethods > 0 && !recvExactFd(clientFd, streamBuf, nmethods))) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
     const uint8_t authOk[2] = { 0x05, 0x00 };
     if (!sendAll(clientFd, authOk, 2, 0)) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
 
     uint8_t reqHdr[4];
     if (!recvExactFd(clientFd, reqHdr, 4) || reqHdr[0] != 0x05 || reqHdr[1] != 0x01) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
 
     IPAddress targetIp;
@@ -1374,8 +1972,8 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
     if (atyp == 0x01) {
         uint8_t addrBuf[6];
         if (!recvExactFd(clientFd, addrBuf, 6)) {
-            closeSocketAbort(client);
-            return;
+            closeFdAbort(clientFd);
+            return false;
         }
         targetIp = IPAddress(addrBuf[0], addrBuf[1], addrBuf[2], addrBuf[3]);
         port = ((uint16_t)addrBuf[4] << 8) | addrBuf[5];
@@ -1386,46 +1984,45 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
         if (!recvExactFd(clientFd, &dlen, 1) || dlen == 0 ||
             !recvExactFd(clientFd, (uint8_t*)dom, dlen) ||
             !recvExactFd(clientFd, portBuf, 2)) {
-            closeSocketAbort(client);
-            return;
+            closeFdAbort(clientFd);
+            return false;
         }
         dom[dlen] = '\0';
         port = ((uint16_t)portBuf[0] << 8) | portBuf[1];
         if (!isValidHostname(dom) || !resolveHostSafe(dom, targetIp)) {
-            closeSocketAbort(client);
-            return;
+            closeFdAbort(clientFd);
+            return false;
         }
     } else {
         const uint8_t errV6[10] = { 0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
         sendAll(clientFd, errV6, 10, 0);
-        closeSocketGraceful(client);
-        return;
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
     if (isPrivateOrReservedIp(targetIp)) {
         const uint8_t errForb[10] = { 0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
         sendAll(clientFd, errForb, 10, 0);
-        closeSocketGraceful(client);
-        return;
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
-    // Если целевой IP принадлежит заблокированной американской подсети DC1/DC3 (149.154.175.*) и включён WS — отклоняем сразу
     if (dcUseWs[1] && targetIp[0] == 149 && targetIp[1] == 154 && (targetIp[2] == 175 || targetIp[2] == 174)) {
         const uint8_t errUnreach[10] = { 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
         sendAll(clientFd, errUnreach, 10, 0);
-        closeSocketGraceful(client);
-        return;
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
     const uint8_t socksOk[10] = { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
     if (!sendAll(clientFd, socksOk, 10, 0)) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
 
     if (!recvExactFd(clientFd, replayBuf, 64, 3000)) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
     size_t replayLen = 64;
 
@@ -1439,28 +2036,26 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
                                (tgMode == TG_MODE_WS || (tgMode == TG_MODE_AUTO && dcUseWs[dcId]));
 
     if (shouldTryWsDirectly) {
-        if (!runTelegramWsFallback(client, dcId, replayBuf, replayLen, streamBuf)) {
-            closeSocketAbort(client);
+        if (enqueueTelegramWsJob(clientFd, dcId, replayBuf, replayLen)) {
+            clientFd = -1; // Право владения передано tgWsWorkerTask!
+            return true;
         }
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
 
     logPrintf("[TG] %s:%u dc=%d mode=%s",
               targetIp.toString().c_str(), port, dcId, TG_MODE_NAMES[tgMode]);
 
-    WiFiClient upstream;
-    bool directConnected = upstream.connect(targetIp, port, 1000);
+    int upstreamFd = connectTcpTimeout(targetIp, port, 1500);
     bool gotServerReply = false;
-    bool eofFromUpstream = false;
 
-    if (!directConnected) {
+    if (upstreamFd < 0) {
         logPrintf("[TG-DIRECT TCP FAIL] %s:%u (dc=%d)", targetIp.toString().c_str(), port, dcId);
     } else {
-        int upstreamFd = upstream.fd();
-        configureSocketTimeoutsAndKeepalive(upstreamFd);
-
-        while (replayLen < HELLO_BUF_SIZE) {
-            int extra = recv(clientFd, replayBuf + replayLen, HELLO_BUF_SIZE - replayLen, MSG_DONTWAIT);
+        size_t maxReplay = (tgMode == TG_MODE_DIRECT) ? HELLO_BUF_SIZE : TG_WS_REPLAY_MAX;
+        while (replayLen < maxReplay) {
+            int extra = recv(clientFd, replayBuf + replayLen, maxReplay - replayLen, MSG_DONTWAIT);
             if (extra <= 0) break;
             replayLen += (size_t)extra;
         }
@@ -1470,7 +2065,7 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
             while (millis() - waitStart < 1000) {
                 fd_set rfd;
                 FD_ZERO(&rfd);
-                if (replayLen < HELLO_BUF_SIZE) FD_SET(clientFd, &rfd);
+                if (replayLen < maxReplay) FD_SET(clientFd, &rfd);
                 FD_SET(upstreamFd, &rfd);
                 int maxFd = (clientFd > upstreamFd ? clientFd : upstreamFd) + 1;
                 struct timeval tv = { 0, 100000 };
@@ -1478,28 +2073,28 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
                 int sel = select(maxFd, &rfd, NULL, NULL, &tv);
                 if (sel < 0) break;
 
-                if (sel > 0 && FD_ISSET(clientFd, &rfd) && replayLen < HELLO_BUF_SIZE) {
-                    size_t space = HELLO_BUF_SIZE - replayLen;
+                if (sel > 0 && FD_ISSET(clientFd, &rfd) && replayLen < maxReplay) {
+                    size_t space = maxReplay - replayLen;
                     int n = recv(clientFd, replayBuf + replayLen, space, 0);
                     if (n <= 0) {
-                        closeSocketAbort(upstream);
-                        closeSocketAbort(client);
-                        return;
+                        closeFdAbort(upstreamFd);
+                        closeFdAbort(clientFd);
+                        return false;
                     }
                     if (!sendAll(upstreamFd, replayBuf + replayLen, (size_t)n, 0)) break;
                     replayLen += (size_t)n;
                 }
 
                 if (sel > 0 && FD_ISSET(upstreamFd, &rfd)) {
-                    int n = recv(upstreamFd, streamBuf, STREAM_BUF_SIZE, 0);
+                    int n = recv(upstreamFd, streamBuf, HS_BUF_SIZE, 0);
                     if (n > 0) {
                         gotServerReply = true;
                         logPrintf("[TG-DIRECT OK %lums] DC%d (%s) rx=%db",
                                   millis() - waitStart, dcId, targetIp.toString().c_str(), n);
                         if (!sendAll(clientFd, streamBuf, (size_t)n, 0)) {
-                            closeSocketAbort(upstream);
-                            closeSocketAbort(client);
-                            return;
+                            closeFdAbort(upstreamFd);
+                            closeFdAbort(clientFd);
+                            return false;
                         }
                     }
                     break;
@@ -1512,47 +2107,22 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
     }
 
     if (gotServerReply) {
-        int upstreamFd = upstream.fd();
-        unsigned long lastActMs = millis();
-        while (true) {
-            fd_set rfd;
-            FD_ZERO(&rfd);
-            FD_SET(clientFd, &rfd);
-            FD_SET(upstreamFd, &rfd);
-            int maxFd = (clientFd > upstreamFd ? clientFd : upstreamFd) + 1;
-
-            uint32_t idleLimit = (uxSemaphoreGetCount(clientSlots) == 0) ? 10000UL : 90000UL;
-            struct timeval tv = { 1, 0 };
-
-            int sel = select(maxFd, &rfd, NULL, NULL, &tv);
-            if (sel == 0) {
-                if (millis() - lastActMs < idleLimit) continue;
-                break;
-            }
-            if (sel < 0) break;
-
-            if (FD_ISSET(clientFd, &rfd)) {
-                int n = recv(clientFd, streamBuf, STREAM_BUF_SIZE, 0);
-                if (n <= 0 || !sendAll(upstreamFd, streamBuf, (size_t)n, 0)) break;
-                lastActMs = millis();
-            }
-            if (FD_ISSET(upstreamFd, &rfd)) {
-                int n = recv(upstreamFd, streamBuf, STREAM_BUF_SIZE, 0);
-                if (n <= 0) { eofFromUpstream = true; break; }
-                lastActMs = millis();
-                if (!sendAll(clientFd, streamBuf, (size_t)n, 0)) break;
-            }
+        char tgHost[24];
+        snprintf(tgHost, sizeof(tgHost), "tg-dc%d", dcId);
+        if (reactorEnqueueHandoff(clientFd, upstreamFd, true, tgHost)) {
+            clientFd = -1; // Передано в Reactor
+            return true;
         }
-        if (eofFromUpstream) upstream.stop(); else closeSocketAbort(upstream);
-        closeSocketGraceful(client);
-        return;
+        closeFdAbort(upstreamFd);
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
-    closeSocketAbort(upstream);
+    closeFdAbort(upstreamFd);
 
     if (tgMode == TG_MODE_DIRECT || dcId < 1 || dcId > 5) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
 
     if (!dcUseWs[dcId]) {
@@ -1560,9 +2130,12 @@ void runSocks5Session(WiFiClient& client, int slotIdx) {
         nvsDirty = true;
     }
 
-    if (!runTelegramWsFallback(client, dcId, replayBuf, replayLen, streamBuf)) {
-        closeSocketAbort(client);
+    if (enqueueTelegramWsJob(clientFd, dcId, replayBuf, replayLen)) {
+        clientFd = -1;
+        return true;
     }
+    closeFdAbort(clientFd);
+    return false;
 }
 
 // --- ГЕНЕРАЦИЯ PAC И ВЕБ-ПАНЕЛИ ---
@@ -1594,11 +2167,11 @@ String generatePacScript() {
 String generateDashboardHtml() {
     String myIp = (ETH.linkUp() ? ETH.localIP().toString() : STATIC_IP.toString());
     String pacUrl = "http://" + myIp + ":" + String(PROXY_PORT) + "/proxy.pac";
-    uint32_t curFastTimeout = constrain(emaTtfbMs * 10, 800UL, 1400UL);
     String tokStr = String(csrfToken, HEX);
 
-    int slotsBusy = MAX_CLIENTS - (int)uxSemaphoreGetCount(clientSlots);
-    int wsBusy    = MAX_WS_SLOTS - (int)uxSemaphoreGetCount(wsSlots);
+    int reactorBusy = (int)activeRelayCount;
+    int hsBusy    = MAX_HANDSHAKE_WORKERS - (hsSlots ? (int)uxSemaphoreGetCount(hsSlots) : 0);
+    int wsBusy    = (int)activeWsCount;
 
     String html;
     html.reserve(4500);
@@ -1610,14 +2183,15 @@ String generateDashboardHtml() {
     html += "input{width:95%;padding:8px;background:#2a2a2a;color:#00ffcc;border:none;border-radius:6px;text-align:center;margin-top:5px;}";
     html += "pre{background:#0b0c10;color:#00ffcc;padding:10px;border-radius:6px;overflow-x:auto;font-size:12px;line-height:1.4;}</style></head><body>";
 
-    html += "<div class='card'><h3>WT32-ETH01 LAN8720A AntiDPI (" + myIp + ":" + String(PROXY_PORT) + ")</h3>";
+    html += "<div class='card'><h3>WT32-ETH01 LAN8720A AntiDPI Reactor (" + myIp + ":" + String(PROXY_PORT) + ")</h3>";
     size_t curMaxBlk = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     html += "<p style='font-size:12px;color:#aaa;'>"
-            "<b>Slots busy: " + String(slotsBusy) + "/" + String(MAX_CLIENTS) + "</b> | "
-            "WS busy: " + String(wsBusy) + "/" + String(MAX_WS_SLOTS) + " | "
-            "DNS Cache Hits: " + String(dnsCacheHits) + "<br>"
+            "<b>Reactor: " + String(reactorBusy) + "/" + String(MAX_RELAY_SESSIONS) + "</b> (LRU Evictions: " + String(reactorLruEvictions) + ") | "
+            "HS Workers: " + String(hsBusy) + "/" + String(MAX_HANDSHAKE_WORKERS) + " | "
+            "TG WS: " + String(wsBusy) + "/" + String(MAX_WS_SLOTS) + "<br>"
+            "DNS SWR Hits: " + String(dnsCacheHits) + " (Stale: " + String(dnsSwrStaleHits) + ") | Fake TTL: " + String(calibratedFakeTtl) + "<br>"
             "SRAM: " + String(ESP.getFreeHeap() / 1024) + " KB (MaxBlk: " + String(curMaxBlk / 1024) + " KB) | "
-            "MinStack: " + String(minStackFreeBytes) + " B | EMA TTFB: " + String(emaTtfbMs) + " ms (TO: " + String(curFastTimeout) + " ms)<br>";
+            "MinStack: " + String(minStackFreeBytes) + " B | EMA TTFB: " + String(emaTtfbMs) + " ms<br>";
     html += "sdkconfig: SOCK=" + String(CONFIG_LWIP_MAX_SOCKETS) +
             " | ACT_TCP=" + String(CONFIG_LWIP_MAX_ACTIVE_TCP) +
             " | WND=" + String(CONFIG_LWIP_TCP_WND_DEFAULT) +
@@ -1664,18 +2238,20 @@ String generateDashboardHtml() {
     return html;
 }
 
-void handleDirectHttpOnProxyPort(WiFiClient& client, const char* firstLine) {
+void handleDirectHttpOnProxyPort(int& clientFd, const char* firstLine) {
     const char* sp1 = strchr(firstLine, ' ');
-    if (!sp1) { closeSocketAbort(client); return; }
+    if (!sp1) { closeFdAbort(clientFd); return; }
     const char* uriStart = sp1 + 1;
     const char* sp2 = strchr(uriStart, ' ');
     String uri = sp2 ? String(uriStart).substring(0, sp2 - uriStart) : String(uriStart);
 
     if (uri.startsWith("http://")) {
         String httpsUrl = "https://" + uri.substring(7);
+        httpsUrl.replace("\r", "");
+        httpsUrl.replace("\n", "");
         String redir = "HTTP/1.1 308 Permanent Redirect\r\nLocation: " + httpsUrl + "\r\nConnection: close\r\n\r\n";
-        sendAll(client.fd(), (const uint8_t*)redir.c_str(), redir.length(), 0);
-        closeSocketGraceful(client);
+        sendAll(clientFd, (const uint8_t*)redir.c_str(), redir.length(), 0);
+        closeFdGracefulTask(clientFd);
         return;
     }
 
@@ -1688,9 +2264,9 @@ void handleDirectHttpOnProxyPort(WiFiClient& client, const char* firstLine) {
                      "Expires: 0\r\n"
                      "Content-Length: " + String(pac.length()) + "\r\n"
                      "Connection: close\r\n\r\n";
-        sendAll(client.fd(), (const uint8_t*)hdr.c_str(), hdr.length(), 0);
-        sendAll(client.fd(), (const uint8_t*)pac.c_str(), pac.length(), 0);
-        closeSocketGraceful(client);
+        sendAll(clientFd, (const uint8_t*)hdr.c_str(), hdr.length(), 0);
+        sendAll(clientFd, (const uint8_t*)pac.c_str(), pac.length(), 0);
+        closeFdGracefulTask(clientFd);
         return;
     }
 
@@ -1698,8 +2274,8 @@ void handleDirectHttpOnProxyPort(WiFiClient& client, const char* firstLine) {
         String expectedTok = "t=" + String(csrfToken, HEX);
         if (uri.indexOf(expectedTok) < 0) {
             const char* forb = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nInvalid CSRF token";
-            sendAll(client.fd(), (const uint8_t*)forb, strlen(forb), 0);
-            closeSocketGraceful(client);
+            sendAll(clientFd, (const uint8_t*)forb, strlen(forb), 0);
+            closeFdGracefulTask(clientFd);
             return;
         }
         int sIdx = uri.indexOf("s=");
@@ -1730,53 +2306,435 @@ void handleDirectHttpOnProxyPort(WiFiClient& client, const char* firstLine) {
         if (uri.indexOf("rst_cache=1") >= 0) {
             if (xSemaphoreTake(cacheMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
                 memset(hostCache, 0, sizeof(hostCache));
+                calibratedFakeTtl = 1;
                 xSemaphoreGive(cacheMutex);
             }
+            if (swrDnsMutex && xSemaphoreTake(swrDnsMutex, 100 / portTICK_PERIOD_MS) == pdTRUE) {
+                memset(swrDnsCache, 0, sizeof(swrDnsCache));
+                xSemaphoreGive(swrDnsMutex);
+            }
+            freeAllDcSessionsSafe();
             nvsDirty = true;
             nvsForceSave = true;
-            logPrintf("=== Host Cache Cleared & NVS Saved ===");
+            logPrintf("=== Host/DNS/TLS Cache Cleared & NVS Saved ===");
         }
         if (uri.indexOf("save=1") >= 0) {
             nvsForceSave = true;
             logPrintf("=== NVS save scheduled ===");
         }
         const char* redir = "HTTP/1.1 302 Found\r\nLocation: /\r\nConnection: close\r\n\r\n";
-        sendAll(client.fd(), (const uint8_t*)redir, strlen(redir), 0);
-        closeSocketGraceful(client);
+        sendAll(clientFd, (const uint8_t*)redir, strlen(redir), 0);
+        closeFdGracefulTask(clientFd);
         return;
     }
 
     String html = generateDashboardHtml();
     String hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
                  String(html.length()) + "\r\nConnection: close\r\n\r\n";
-    sendAll(client.fd(), (const uint8_t*)hdr.c_str(), hdr.length(), 0);
-    sendAll(client.fd(), (const uint8_t*)html.c_str(), html.length(), 0);
-    closeSocketGraceful(client);
+    sendAll(clientFd, (const uint8_t*)hdr.c_str(), hdr.length(), 0);
+    sendAll(clientFd, (const uint8_t*)html.c_str(), html.length(), 0);
+    closeFdGracefulTask(clientFd);
 }
 
-// --- ОСНОВНАЯ ФУНКЦИЯ СЕССИИ ---
-void runProxySession(WiFiClient& client, int slotIdx) {
-    int clientFd = client.fd();
-    configureSocketTimeoutsAndKeepalive(clientFd);
+// --- ISOLATED MANAGEMENT & BACKGROUND SWR DNS TASK ---
+void mgmtTask(void* param) {
+    char reqBuf[1024];
+    while (true) {
+        int clientFd = -1;
+        if (xQueueReceive(mgmtFdQueue, &clientFd, 40 / portTICK_PERIOD_MS) == pdTRUE) {
+            if (clientFd >= 0) {
+                setNonBlocking(clientFd, false);
+                configureSocketTimeoutsAndKeepalive(clientFd);
+                size_t reqLen = 0;
+                unsigned long startMs = millis();
+                bool headerComplete = false;
 
-    fd_set initFds;
-    FD_ZERO(&initFds);
-    FD_SET(clientFd, &initFds);
-    struct timeval initTv = { 3, 0 };
-    if (select(clientFd + 1, &initFds, NULL, NULL, &initTv) <= 0) {
-        closeSocketAbort(client);
-        return;
+                while (millis() - startMs < 2000 && reqLen < sizeof(reqBuf) - 1) {
+                    fd_set rfd;
+                    FD_ZERO(&rfd);
+                    FD_SET(clientFd, &rfd);
+                    struct timeval tv = { 0, 100000 };
+                    int s = select(clientFd + 1, &rfd, NULL, NULL, &tv);
+                    if (s <= 0) {
+                        if (s < 0) break;
+                        continue;
+                    }
+                    int r = recv(clientFd, reqBuf + reqLen, sizeof(reqBuf) - 1 - reqLen, 0);
+                    if (r <= 0) break;
+                    reqLen += (size_t)r;
+                    reqBuf[reqLen] = '\0';
+                    if (strstr(reqBuf, "\r\n\r\n") != NULL) {
+                        headerComplete = true;
+                        break;
+                    }
+                }
+
+                if (!headerComplete) {
+                    closeFdAbort(clientFd);
+                } else {
+                    char* eol = strstr(reqBuf, "\r\n");
+                    if (eol) *eol = '\0';
+                    if (strncmp(reqBuf, "GET ", 4) == 0 || strncmp(reqBuf, "HEAD ", 5) == 0) {
+                        handleDirectHttpOnProxyPort(clientFd, reqBuf);
+                    } else {
+                        const char* badReq = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+                        sendAll(clientFd, (const uint8_t*)badReq, strlen(badReq), 0);
+                        closeFdGracefulTask(clientFd);
+                    }
+                }
+            }
+        }
+
+        // Фоновое обновление устаревших (Stale) записей DNS SWR — только когда нет срочных HTTP-запросов
+        DnsRefreshReq dnsReq;
+        while (uxQueueMessagesWaiting(mgmtFdQueue) == 0 && dnsRefreshQueue &&
+               xQueueReceive(dnsRefreshQueue, &dnsReq, 0) == pdTRUE) {
+            refreshDnsEntryBackground(dnsReq.host);
+        }
+
+        uint32_t watermark = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+        if (watermark < minStackFreeBytes) minStackFreeBytes = watermark;
+    }
+}
+
+// --- NON-BLOCKING REACTOR RELAY ENGINE ---
+static int freeTxStallCount() {
+    int cnt = 0;
+    for (int i = 0; i < MAX_TX_STALL_BUFS; i++) {
+        if (!txStallInUse[i]) cnt++;
+    }
+    return cnt;
+}
+
+static int8_t allocTxStallBuf() {
+    for (int i = 0; i < MAX_TX_STALL_BUFS; i++) {
+        if (!txStallInUse[i]) {
+            txStallInUse[i] = true;
+            return (int8_t)i;
+        }
+    }
+    return -1;
+}
+
+static void freeTxStallBuf(int8_t& idx) {
+    if (idx >= 0 && idx < MAX_TX_STALL_BUFS) {
+        txStallInUse[idx] = false;
+    }
+    idx = -1;
+}
+
+static void closeRelaySession(int idx, bool activeAbortUpstream) {
+    freeTxStallBuf(relaySessions[idx].stallIdx[0]);
+    freeTxStallBuf(relaySessions[idx].stallIdx[1]);
+    relaySessions[idx].stallOff[0] = 0;
+    relaySessions[idx].stallLen[0] = 0;
+    relaySessions[idx].stallOff[1] = 0;
+    relaySessions[idx].stallLen[1] = 0;
+
+    closeFdFinQuick(relaySessions[idx].clientFd);
+    if (activeAbortUpstream) {
+        closeFdAbort(relaySessions[idx].upstreamFd);
+    } else {
+        closeFdFinQuick(relaySessions[idx].upstreamFd);
+    }
+    relaySessions[idx].inUse = false;
+}
+
+static int evictOldestRelaySession(uint32_t now, uint32_t minIdleMs) {
+    int bestIdx = -1;
+    uint32_t bestAge = 0;
+
+    // Сначала ищем самый старый простаивающий не-потоковый (web/thumbnail) сокет
+    for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+        if (!relaySessions[i].inUse || relaySessions[i].isLongStream) continue;
+        uint32_t age = now - relaySessions[i].lastActivityMs;
+        if (age >= minIdleMs && age >= bestAge) {
+            bestAge = age;
+            bestIdx = i;
+        }
+    }
+    // Если таких нет, ищем среди всех сессий (включая старые простаивающие видео-сегменты)
+    if (bestIdx < 0) {
+        for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+            if (!relaySessions[i].inUse) continue;
+            uint32_t age = now - relaySessions[i].lastActivityMs;
+            if (age >= minIdleMs && age >= bestAge) {
+                bestAge = age;
+                bestIdx = i;
+            }
+        }
     }
 
+    if (bestIdx >= 0) {
+        reactorLruEvictions++;
+        logPrintf("[REACTOR-LRU] Evict: %s (idle %ums)", relaySessions[bestIdx].host, (unsigned)bestAge);
+        closeRelaySession(bestIdx, true);
+        return bestIdx;
+    }
+    return -1;
+}
+
+static bool reactorForwardData(int sessIdx, int dir, int dstFd, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(dstFd, data + sent, len - sent, MSG_DONTWAIT);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            size_t rem = len - sent;
+            int8_t sIdx = allocTxStallBuf();
+            if (sIdx >= 0 && rem <= REACTOR_STALL_SIZE) {
+                memcpy(txStallPool[sIdx], data + sent, rem);
+                relaySessions[sessIdx].stallIdx[dir] = sIdx;
+                relaySessions[sessIdx].stallOff[dir] = 0;
+                relaySessions[sessIdx].stallLen[dir] = (uint16_t)rem;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+void reactorTask(void* param) {
+    uint32_t lastSweepMs = millis();
+    while (true) {
+        uint32_t now = millis();
+        int steadyCap = MAX_STEADY_TUNNELS - (int)activeWsCount;
+        if (steadyCap < 2) steadyCap = 2;
+        if (steadyCap > MAX_RELAY_SESSIONS) steadyCap = MAX_RELAY_SESSIONS;
+
+        // 1. Прием новых хэндшейков без блокировки mutex на чтении/записи
+        RelayHandoffMsg msg;
+        while (reactorAddQueue && xQueueReceive(reactorAddQueue, &msg, 0) == pdTRUE) {
+            int curUsed = 0;
+            int freeSlot = -1;
+            for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+                if (relaySessions[i].inUse) curUsed++;
+                else if (freeSlot < 0) freeSlot = i;
+            }
+
+            int targetIdx = (curUsed < steadyCap) ? freeSlot : -1;
+            if (targetIdx < 0) {
+                targetIdx = evictOldestRelaySession(now, 1500);
+                if (targetIdx < 0 && curUsed >= steadyCap) {
+                    targetIdx = evictOldestRelaySession(now, 200);
+                }
+            }
+
+            if (targetIdx >= 0) {
+                relaySessions[targetIdx].clientFd = msg.clientFd;
+                relaySessions[targetIdx].upstreamFd = msg.upstreamFd;
+                relaySessions[targetIdx].lastActivityMs = now;
+                relaySessions[targetIdx].bytesUp = 0;
+                relaySessions[targetIdx].bytesDown = 0;
+                relaySessions[targetIdx].stallIdx[0] = -1;
+                relaySessions[targetIdx].stallIdx[1] = -1;
+                relaySessions[targetIdx].stallOff[0] = 0;
+                relaySessions[targetIdx].stallLen[0] = 0;
+                relaySessions[targetIdx].stallOff[1] = 0;
+                relaySessions[targetIdx].stallLen[1] = 0;
+                relaySessions[targetIdx].isLongStream = msg.isLongStream;
+                relaySessions[targetIdx].inUse = true;
+                strncpy(relaySessions[targetIdx].host, msg.host, 35);
+                relaySessions[targetIdx].host[35] = '\0';
+            } else {
+                closeFdFinQuick(msg.clientFd);
+                closeFdAbort(msg.upstreamFd);
+            }
+        }
+
+        // 2. Точный подсчет активных слотов + периодическая очистка простаивающих соединений
+        int activeCount = 0;
+        for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+            if (relaySessions[i].inUse) activeCount++;
+        }
+
+        if (now - lastSweepMs >= 500 || activeCount > steadyCap) {
+            lastSweepMs = now;
+            while (activeCount > steadyCap) {
+                if (evictOldestRelaySession(now, 200) < 0) break;
+                activeCount--;
+            }
+            for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+                if (!relaySessions[i].inUse) continue;
+                uint32_t idleMs = now - relaySessions[i].lastActivityMs;
+                uint32_t idleTimeout = relaySessions[i].isLongStream
+                                       ? ((activeCount >= steadyCap) ? 25000UL : 90000UL)
+                                       : ((activeCount >= steadyCap - 1) ? 8000UL : 45000UL);
+                if (idleMs > idleTimeout) {
+                    reactorLruEvictions++;
+                    logPrintf("[REACTOR-IDLE] Close: %s (idle %ums)", relaySessions[i].host, (unsigned)idleMs);
+                    closeRelaySession(i, true);
+                    activeCount--;
+                }
+            }
+        }
+        activeRelayCount = activeCount;
+
+        if (activeCount == 0) {
+            if (reactorWakeFd >= 0) {
+                fd_set wfd;
+                FD_ZERO(&wfd);
+                FD_SET(reactorWakeFd, &wfd);
+                struct timeval idleTv = { 0, 250000 };
+                if (select(reactorWakeFd + 1, &wfd, NULL, NULL, &idleTv) > 0 && FD_ISSET(reactorWakeFd, &wfd)) {
+                    uint64_t val = 0;
+                    read(reactorWakeFd, &val, sizeof(val));
+                }
+            } else {
+                vTaskDelay(10 / portTICK_PERIOD_MS);
+            }
+            continue;
+        }
+
+        fd_set readFds, writeFds;
+        FD_ZERO(&readFds);
+        FD_ZERO(&writeFds);
+        int maxFd = -1;
+        bool hasWriteFds = false;
+        bool allowNewReads = (freeTxStallCount() > 0);
+
+        if (reactorWakeFd >= 0) {
+            FD_SET(reactorWakeFd, &readFds);
+            if (reactorWakeFd > maxFd) maxFd = reactorWakeFd;
+        }
+
+        for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+            if (!relaySessions[i].inUse) continue;
+            int cFd = relaySessions[i].clientFd;
+            int uFd = relaySessions[i].upstreamFd;
+            if (cFd >= 0) {
+                if (allowNewReads && relaySessions[i].stallIdx[0] < 0) {
+                    FD_SET(cFd, &readFds);
+                    if (cFd > maxFd) maxFd = cFd;
+                }
+                if (relaySessions[i].stallIdx[1] >= 0) {
+                    FD_SET(cFd, &writeFds);
+                    hasWriteFds = true;
+                    if (cFd > maxFd) maxFd = cFd;
+                }
+            }
+            if (uFd >= 0) {
+                if (allowNewReads && relaySessions[i].stallIdx[1] < 0) {
+                    FD_SET(uFd, &readFds);
+                    if (uFd > maxFd) maxFd = uFd;
+                }
+                if (relaySessions[i].stallIdx[0] >= 0) {
+                    FD_SET(uFd, &writeFds);
+                    hasWriteFds = true;
+                    if (uFd > maxFd) maxFd = uFd;
+                }
+            }
+        }
+
+        if (maxFd < 0) {
+            vTaskDelay(10 / portTICK_PERIOD_MS);
+            continue;
+        }
+
+        struct timeval tv = { 0, 250000 }; // Пробуждение мгновенно через reactorWakeFd; таймаут только для sweep
+        int sel = select(maxFd + 1, &readFds, hasWriteFds ? &writeFds : NULL, NULL, &tv);
+        if (sel <= 0) continue;
+
+        if (reactorWakeFd >= 0 && FD_ISSET(reactorWakeFd, &readFds)) {
+            uint64_t val = 0;
+            read(reactorWakeFd, &val, sizeof(val));
+        }
+
+        now = millis();
+        for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+            if (!relaySessions[i].inUse) continue;
+            int cFd = relaySessions[i].clientFd;
+            int uFd = relaySessions[i].upstreamFd;
+            bool closeSession = false;
+            bool activeAbortUpstream = true;
+
+            // Сначала доотправляем отложенные хвосты backpressure (writeFds)
+            for (int dir = 0; dir < 2 && !closeSession; dir++) {
+                int8_t sIdx = relaySessions[i].stallIdx[dir];
+                if (sIdx < 0) continue;
+                int dstFd = (dir == 0) ? uFd : cFd;
+                if (dstFd >= 0 && FD_ISSET(dstFd, &writeFds)) {
+                    uint16_t off = relaySessions[i].stallOff[dir];
+                    uint16_t tot = relaySessions[i].stallLen[dir];
+                    int w = send(dstFd, txStallPool[sIdx] + off, tot - off, MSG_DONTWAIT);
+                    if (w > 0) {
+                        off += (uint16_t)w;
+                        relaySessions[i].lastActivityMs = now;
+                        if (off >= tot) {
+                            freeTxStallBuf(relaySessions[i].stallIdx[dir]);
+                            relaySessions[i].stallOff[dir] = 0;
+                            relaySessions[i].stallLen[dir] = 0;
+                        } else {
+                            relaySessions[i].stallOff[dir] = off;
+                        }
+                    } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        closeSession = true;
+                    }
+                }
+            }
+
+            if (!closeSession && cFd >= 0 && relaySessions[i].stallIdx[0] < 0 && FD_ISSET(cFd, &readFds)) {
+                int r = recv(cFd, reactorRelayBuf, sizeof(reactorRelayBuf), MSG_DONTWAIT);
+                if (r > 0) {
+                    relaySessions[i].lastActivityMs = now;
+                    relaySessions[i].bytesUp += (uint32_t)r;
+                    if (!reactorForwardData(i, 0, uFd, reactorRelayBuf, (size_t)r)) {
+                        closeSession = true;
+                    }
+                } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    closeSession = true;
+                }
+            }
+
+            if (!closeSession && uFd >= 0 && relaySessions[i].stallIdx[1] < 0 && FD_ISSET(uFd, &readFds)) {
+                int r = recv(uFd, reactorRelayBuf, sizeof(reactorRelayBuf), MSG_DONTWAIT);
+                if (r > 0) {
+                    relaySessions[i].lastActivityMs = now;
+                    relaySessions[i].bytesDown += (uint32_t)r;
+                    if (!reactorForwardData(i, 1, cFd, reactorRelayBuf, (size_t)r)) {
+                        closeSession = true;
+                    }
+                } else if (r == 0) {
+                    activeAbortUpstream = false;
+                    closeSession = true;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    closeSession = true;
+                }
+            }
+
+            if (closeSession) {
+                closeRelaySession(i, activeAbortUpstream);
+            }
+        }
+    }
+}
+
+// --- ОСНОВНАЯ ФУНКЦИЯ СЕССИИ (HANDSHAKE) ---
+bool runProxySession(int& clientFd, int slotIdx) {
+    setNonBlocking(clientFd, false);
+    configureSocketTimeoutsAndKeepalive(clientFd);
+
     uint8_t firstByte = 0;
-    if (recv(clientFd, &firstByte, 1, MSG_PEEK) <= 0) {
-        closeSocketAbort(client);
-        return;
+    if (recv(clientFd, &firstByte, 1, MSG_PEEK | MSG_DONTWAIT) <= 0) {
+        fd_set initFds;
+        FD_ZERO(&initFds);
+        FD_SET(clientFd, &initFds);
+        struct timeval initTv = { 1, 500000 };
+        if (select(clientFd + 1, &initFds, NULL, NULL, &initTv) <= 0 ||
+            recv(clientFd, &firstByte, 1, MSG_PEEK) <= 0) {
+            closeFdAbort(clientFd);
+            return false;
+        }
     }
 
     if (firstByte == 0x05) {
-        runSocks5Session(client, slotIdx);
-        return;
+        return runSocks5Session(clientFd, slotIdx);
     }
 
     char* reqBuf = (char*)streamPool[slotIdx];
@@ -1784,45 +2742,54 @@ void runProxySession(WiFiClient& client, int slotIdx) {
     unsigned long startMs = millis();
     bool headerComplete = false;
 
-    while (client.connected() && millis() - startMs < 3000 && reqLen < 1023) {
-        int avail = client.available();
-        if (avail > 0) {
-            int c = client.read();
-            if (c < 0) break;
-            reqBuf[reqLen++] = (char)c;
-            reqBuf[reqLen] = '\0';
-            if (reqLen >= 4 && memcmp(reqBuf + reqLen - 4, "\r\n\r\n", 4) == 0) {
-                headerComplete = true;
+    while (millis() - startMs < 2000 && reqLen < 1023) {
+        int peeked = recv(clientFd, reqBuf, 1023, MSG_PEEK | MSG_DONTWAIT);
+        if (peeked > 0) {
+            reqBuf[peeked] = '\0';
+            char* endHdr = strstr(reqBuf, "\r\n\r\n");
+            if (endHdr != NULL) {
+                size_t exactLen = (size_t)(endHdr - reqBuf) + 4;
+                if (recvExactFd(clientFd, (uint8_t*)reqBuf, exactLen, 500)) {
+                    reqLen = exactLen;
+                    reqBuf[reqLen] = '\0';
+                    headerComplete = true;
+                }
                 break;
             }
-        } else {
-            vTaskDelay(1 / portTICK_PERIOD_MS);
+            if (peeked >= 1023) break;
+        } else if (peeked == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            break;
         }
+        fd_set rfd;
+        FD_ZERO(&rfd);
+        FD_SET(clientFd, &rfd);
+        struct timeval tv = { 0, 50000 };
+        if (select(clientFd + 1, &rfd, NULL, NULL, &tv) < 0) break;
     }
 
     if (!headerComplete) {
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(clientFd);
+        return false;
     }
 
     char* eol = strstr(reqBuf, "\r\n");
     if (eol) *eol = '\0';
 
-    if (strncmp(reqBuf, "GET ", 4) == 0) {
-        handleDirectHttpOnProxyPort(client, reqBuf);
-        return;
+    if (strncmp(reqBuf, "GET ", 4) == 0 || strncmp(reqBuf, "HEAD ", 5) == 0) {
+        handleDirectHttpOnProxyPort(clientFd, reqBuf);
+        return false;
     }
 
     if (strncmp(reqBuf, "CONNECT ", 8) != 0) {
         const char* badReq = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
         sendAll(clientFd, (const uint8_t*)badReq, strlen(badReq), 0);
-        closeSocketGraceful(client);
-        return;
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
     char* targetStart = reqBuf + 8;
     char* spaceAfterTarget = strchr(targetStart, ' ');
-    if (!spaceAfterTarget) { closeSocketAbort(client); return; }
+    if (!spaceAfterTarget) { closeFdAbort(clientFd); return false; }
     *spaceAfterTarget = '\0';
 
     char* colon = strchr(targetStart, ':');
@@ -1835,11 +2802,12 @@ void runProxySession(WiFiClient& client, int slotIdx) {
     if (port != 443 || !isValidHostname(targetStart)) {
         const char* forb = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
         sendAll(clientFd, (const uint8_t*)forb, strlen(forb), 0);
-        closeSocketGraceful(client);
-        return;
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
     String host = String(targetStart);
+    bool isLongStream = host.endsWith(".googlevideo.com") || host.equalsIgnoreCase("googlevideo.com");
     bool useAltGfeIp = false;
     uint8_t activeStrat = getHostStrategy(host, useAltGfeIp);
 
@@ -1848,15 +2816,15 @@ void runProxySession(WiFiClient& client, int slotIdx) {
     bool dnsOk = resolveHostSafe(host.c_str(), targetIp);
     if (!dnsOk) {
         if (isGoogleFrontEndHost(host)) {
-            targetIp = lastWorkingGfeIp;
+            targetIp = getGfeFallbackIp(host);
             dnsOk = true;
             logPrintf("[DNS FAILOVER] %s -> %s", host.c_str(), targetIp.toString().c_str());
         } else {
             logPrintf("[DNS FAIL] %s", host.c_str());
             const char* badGw = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
             sendAll(clientFd, (const uint8_t*)badGw, strlen(badGw), 0);
-            closeSocketGraceful(client);
-            return;
+            closeFdGracefulTask(clientFd);
+            return false;
         }
     }
     unsigned long dnsMs = millis() - dnsStart;
@@ -1865,38 +2833,32 @@ void runProxySession(WiFiClient& client, int slotIdx) {
         logPrintf("[BLOCKED LAN IP] %s -> %s", host.c_str(), targetIp.toString().c_str());
         const char* forb = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
         sendAll(clientFd, (const uint8_t*)forb, strlen(forb), 0);
-        closeSocketGraceful(client);
-        return;
+        closeFdGracefulTask(clientFd);
+        return false;
     }
 
-    WiFiClient upstream;
-    if (!upstream.connect(targetIp, port, 3000)) {
+    int upstreamFd = connectTcpTimeout(targetIp, port, 1500);
+    if (upstreamFd < 0) {
         logPrintf("[TCP FAIL] %s -> %s", host.c_str(), targetIp.toString().c_str());
         enableGfeIpFailoverOnly(host, useAltGfeIp);
-        if (isGoogleFrontEndHost(host) && targetIp != lastWorkingGfeIp) {
-            targetIp = lastWorkingGfeIp;
-            if (!upstream.connect(targetIp, port, 2500)) {
-                const char* badGw = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
-                sendAll(clientFd, (const uint8_t*)badGw, strlen(badGw), 0);
-                closeSocketGraceful(client);
-                return;
-            }
-        } else {
+        IPAddress altIp = getGfeFallbackIp(host);
+        if (isGoogleFrontEndHost(host) && targetIp != altIp) {
+            targetIp = altIp;
+            upstreamFd = connectTcpTimeout(targetIp, port, 1200);
+        }
+        if (upstreamFd < 0) {
             const char* badGw = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
             sendAll(clientFd, (const uint8_t*)badGw, strlen(badGw), 0);
-            closeSocketGraceful(client);
-            return;
+            closeFdGracefulTask(clientFd);
+            return false;
         }
     }
 
-    int upstreamFd = upstream.fd();
-    configureSocketTimeoutsAndKeepalive(upstreamFd);
-
     const char* okMsg = "HTTP/1.1 200 Connection Established\r\n\r\n";
     if (!sendAll(clientFd, (const uint8_t*)okMsg, strlen(okMsg), 0)) {
-        closeSocketAbort(upstream);
-        closeSocketAbort(client);
-        return;
+        closeFdAbort(upstreamFd);
+        closeFdAbort(clientFd);
+        return false;
     }
 
     uint8_t* buffer = streamPool[slotIdx];
@@ -1909,7 +2871,6 @@ void runProxySession(WiFiClient& client, int slotIdx) {
     bool gotServerReply = false;
     bool eofFromUpstream = false;
     unsigned long helloSentMs = 0;
-    unsigned long lastActMs = millis();
 
     while (true) {
         fd_set readFds;
@@ -1919,11 +2880,10 @@ void runProxySession(WiFiClient& client, int slotIdx) {
         int maxFd = (clientFd > upstreamFd ? clientFd : upstreamFd) + 1;
 
         uint32_t fastLimit = constrain(emaTtfbMs * 10, 800UL, 1400UL);
-        uint32_t idleLimit = (uxSemaphoreGetCount(clientSlots) == 0) ? 10000UL : 90000UL;
-        bool isThumbHost = host.endsWith("ytimg.com") || host.endsWith("ggpht.com");
+        bool isThumbHost = host.endsWith("ytimg.com") || host.endsWith("ggpht.com") || host.endsWith("googleusercontent.com");
         uint32_t waitTimeoutMs = helloPending
                                  ? (isThumbHost ? 1000UL : ((activeStrat == 4) ? 3200UL : fastLimit))
-                                 : 1000UL;
+                                 : 2000UL;
 
         struct timeval tv;
         tv.tv_sec = waitTimeoutMs / 1000;
@@ -1937,29 +2897,24 @@ void runProxySession(WiFiClient& client, int slotIdx) {
 
                 if (savedHelloLen > 0 && retryCount < 2) {
                     retryCount++;
-                    closeSocketAbort(upstream);
-                    if (useAltGfeIp && isGoogleFrontEndHost(host)) targetIp = lastWorkingGfeIp;
-                    if (upstream.connect(targetIp, port, 2500)) {
-                        upstreamFd = upstream.fd();
-                        configureSocketTimeoutsAndKeepalive(upstreamFd);
+                    closeFdAbort(upstreamFd);
+                    if (useAltGfeIp && isGoogleFrontEndHost(host)) targetIp = getGfeFallbackIp(host);
+                    upstreamFd = connectTcpTimeout(targetIp, port, 1200);
+                    if (upstreamFd >= 0) {
                         helloSentMs = millis();
-                        lastActMs = millis();
                         if (executeClientHelloBypass(upstreamFd, savedHello, savedHelloLen, activeStrat, host.c_str(), targetIp)) {
                             continue;
                         }
                     }
                 }
-            } else if (millis() - lastActMs < idleLimit) {
-                continue;
             }
             break;
         }
         if (sel < 0) break;
 
         if (FD_ISSET(clientFd, &readFds)) {
-            int len = recv(clientFd, buffer, STREAM_BUF_SIZE, 0);
+            int len = recv(clientFd, buffer, HS_BUF_SIZE, 0);
             if (len <= 0) break;
-            lastActMs = millis();
 
             if (isFirstPacket) {
                 isFirstPacket = false;
@@ -1968,7 +2923,7 @@ void runProxySession(WiFiClient& client, int slotIdx) {
                     size_t totalExpected = 5 + recLen;
                     unsigned long t0 = millis();
 
-                    while ((size_t)len < totalExpected && totalExpected <= STREAM_BUF_SIZE && millis() - t0 < 250) {
+                    while ((size_t)len < totalExpected && totalExpected <= HS_BUF_SIZE && millis() - t0 < 250) {
                         fd_set rfd;
                         FD_ZERO(&rfd);
                         FD_SET(clientFd, &rfd);
@@ -2000,7 +2955,7 @@ void runProxySession(WiFiClient& client, int slotIdx) {
         }
 
         if (FD_ISSET(upstreamFd, &readFds)) {
-            int len = recv(upstreamFd, buffer, STREAM_BUF_SIZE, 0);
+            int len = recv(upstreamFd, buffer, HS_BUF_SIZE, 0);
             if (len <= 0) {
                 eofFromUpstream = true;
                 if (helloPending) {
@@ -2009,13 +2964,11 @@ void runProxySession(WiFiClient& client, int slotIdx) {
 
                     if (savedHelloLen > 0 && retryCount < 2) {
                         retryCount++;
-                        closeSocketAbort(upstream);
-                        if (useAltGfeIp && isGoogleFrontEndHost(host)) targetIp = lastWorkingGfeIp;
-                        if (upstream.connect(targetIp, port, 2500)) {
-                            upstreamFd = upstream.fd();
-                            configureSocketTimeoutsAndKeepalive(upstreamFd);
+                        closeFdAbort(upstreamFd);
+                        if (useAltGfeIp && isGoogleFrontEndHost(host)) targetIp = getGfeFallbackIp(host);
+                        upstreamFd = connectTcpTimeout(targetIp, port, 1200);
+                        if (upstreamFd >= 0) {
                             helloSentMs = millis();
-                            lastActMs = millis();
                             if (executeClientHelloBypass(upstreamFd, savedHello, savedHelloLen, activeStrat, host.c_str(), targetIp)) {
                                 continue;
                             }
@@ -2024,8 +2977,6 @@ void runProxySession(WiFiClient& client, int slotIdx) {
                 }
                 break;
             }
-
-            lastActMs = millis();
 
             if (!gotServerReply) {
                 gotServerReply = true;
@@ -2040,41 +2991,48 @@ void runProxySession(WiFiClient& client, int slotIdx) {
             }
 
             if (!sendAll(clientFd, buffer, (size_t)len, 0)) break;
+
+            // Хэндшейк завершен: передаем пару raw FD в единый неблокирующий Reactor Relay!
+            if (reactorEnqueueHandoff(clientFd, upstreamFd, isLongStream, host.c_str())) {
+                clientFd = -1;
+                upstreamFd = -1;
+                return true;
+            }
+            break;
         }
     }
 
     if (gotServerReply) {
-        if (eofFromUpstream) upstream.stop(); else closeSocketAbort(upstream);
-        closeSocketGraceful(client);
+        if (eofFromUpstream) closeFdFinQuick(upstreamFd); else closeFdAbort(upstreamFd);
+        closeFdGracefulTask(clientFd);
     } else {
-        closeSocketAbort(upstream);
-        closeSocketAbort(client);
+        closeFdAbort(upstreamFd);
+        closeFdAbort(clientFd);
     }
+    return false;
 }
 
-void workerTask(void* param) {
+void hsWorkerTask(void* param) {
     int mySlot = (int)(intptr_t)param;
     while (true) {
-        int triggeredSlot = -1;
-        if (xQueueReceive(workerQueues[mySlot], &triggeredSlot, portMAX_DELAY) == pdTRUE) {
-            runProxySession(clientSlotPool[mySlot], mySlot);
+        int clientFd = -1;
+        if (xQueueReceive(incomingFdQueue, &clientFd, portMAX_DELAY) == pdTRUE) {
+            if (clientFd >= 0) {
+                bool handedOff = runProxySession(clientFd, mySlot);
+                if (!handedOff && clientFd >= 0) {
+                    closeFdGracefulTask(clientFd);
+                }
+            }
 
-            // 1. Закрываем сокет и сбрасываем shared_ptr дескриптора в воркере
-            clientSlotPool[mySlot].stop();
-            clientSlotPool[mySlot] = WiFiClient();
-
-            // 2. Отслеживаем минимальный запас стека воркера
             uint32_t watermark = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
             if (watermark < minStackFreeBytes) {
                 minStackFreeBytes = watermark;
                 if (watermark < 512) {
-                    logPrintf("[WARN] Low worker stack watermark: %u bytes", (unsigned)watermark);
+                    logPrintf("[WARN] Low HS stack watermark: %u bytes", (unsigned)watermark);
                 }
             }
 
-            // 3. Освобождаем слот строго после очистки ресурсов
-            releaseSlotIndex(mySlot);
-            xSemaphoreGive(clientSlots);
+            xSemaphoreGive(hsSlots);
         }
     }
 }
@@ -2085,38 +3043,100 @@ void setup() {
 
     logMutex = xSemaphoreCreateMutex();
     cacheMutex = xSemaphoreCreateMutex();
-    dnsMutex = xSemaphoreCreateMutex();
-    slotMaskMutex = xSemaphoreCreateMutex();
+    swrDnsMutex = xSemaphoreCreateMutex();
+    dnsIoMutex = xSemaphoreCreateMutex();
     tlsHandshakeMutex = xSemaphoreCreateMutex();
     wsTlsMutex = xSemaphoreCreateMutex();
-    clientSlots = xSemaphoreCreateCounting(MAX_CLIENTS, MAX_CLIENTS);
+    tgJobMutex = xSemaphoreCreateMutex();
+    hsSlots = xSemaphoreCreateCounting(MAX_HANDSHAKE_WORKERS, MAX_HANDSHAKE_WORKERS);
     wsSlots = xSemaphoreCreateCounting(MAX_WS_SLOTS, MAX_WS_SLOTS);
 
+    incomingFdQueue = xQueueCreate(MAX_HANDSHAKE_WORKERS * 2, sizeof(int));
+    mgmtFdQueue = xQueueCreate(4, sizeof(int));
+    reactorAddQueue = xQueueCreate(4, sizeof(RelayHandoffMsg));
+    tgWsQueue = xQueueCreate(MAX_WS_SLOTS, sizeof(int));
+    dnsRefreshQueue = xQueueCreate(8, sizeof(DnsRefreshReq));
+
+    esp_vfs_eventfd_config_t evCfg = ESP_VFS_EVENTD_CONFIG_DEFAULT();
+    evCfg.max_fds = 1;
+    if (esp_vfs_eventfd_register(&evCfg) == ESP_OK) {
+        reactorWakeFd = eventfd(0, 0);
+    }
+
     memset(hostCache, 0, sizeof(hostCache));
-    memset(dnsCache, 0, sizeof(dnsCache));
+    memset(swrDnsCache, 0, sizeof(swrDnsCache));
+    memset(relaySessions, 0, sizeof(relaySessions));
+    for (int i = 0; i < MAX_RELAY_SESSIONS; i++) {
+        relaySessions[i].clientFd = -1;
+        relaySessions[i].upstreamFd = -1;
+        relaySessions[i].stallIdx[0] = -1;
+        relaySessions[i].stallIdx[1] = -1;
+    }
+    memset(pendingAccepts, 0, sizeof(pendingAccepts));
+    for (int i = 0; i < MAX_PENDING_ACCEPTS; i++) pendingAccepts[i].fd = -1;
+    memset(txStallInUse, 0, sizeof(txStallInUse));
+    memset(tgWsJobInUse, 0, sizeof(tgWsJobInUse));
     memset(logs, 0, sizeof(logs));
-    memset(slotInUse, 0, sizeof(slotInUse));
     memset(wsTlsSlotInUse, 0, sizeof(wsTlsSlotInUse));
+    for (int i = 0; i < 6; i++) {
+        mbedtls_ssl_session_init(&savedDcSession[i]);
+        dcSessionValid[i] = false;
+    }
 
-    // Инициализация статических буферов и запуск пула задач воркеров
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        streamPool[i] = streamBuffers[i];
-        helloPool[i]  = helloBuffers[i];
-        workerQueues[i] = xQueueCreate(1, sizeof(int));
+    for (int i = 0; i < MAX_HANDSHAKE_WORKERS; i++) {
+        streamPool[i] = hsStreamBuffers[i];
+        helloPool[i]  = hsHelloBuffers[i];
 
-        char tname[12];
-        snprintf(tname, sizeof(tname), "worker_%d", i);
-        workerTaskHandles[i] = xTaskCreateStaticPinnedToCore(
-            workerTask,
+        char tname[16];
+        snprintf(tname, sizeof(tname), "hs_worker_%d", i);
+        hsWorkerHandles[i] = xTaskCreateStaticPinnedToCore(
+            hsWorkerTask,
             tname,
-            WORKER_STACK_BYTES,
+            HS_STACK_BYTES,
             (void*)(intptr_t)i,
-            1,
-            workerStacks[i],
-            &workerTCBs[i],
-            1 // Pin to Core 1
+            2,
+            hsWorkerStacks[i],
+            &hsWorkerTCBs[i],
+            1
         );
     }
+
+    for (int i = 0; i < MAX_WS_SLOTS; i++) {
+        char tname[16];
+        snprintf(tname, sizeof(tname), "tg_ws_%d", i);
+        tgWsHandles[i] = xTaskCreateStaticPinnedToCore(
+            tgWsWorkerTask,
+            tname,
+            TG_WS_STACK_BYTES,
+            (void*)(intptr_t)i,
+            1,
+            tgWsStacks[i],
+            &tgWsTCBs[i],
+            0
+        );
+    }
+
+    mgmtHandle = xTaskCreateStaticPinnedToCore(
+        mgmtTask,
+        "mgmt_http",
+        MGMT_STACK_BYTES,
+        NULL,
+        1,
+        mgmtTaskStack,
+        &mgmtTCB,
+        1
+    );
+
+    reactorHandle = xTaskCreateStaticPinnedToCore(
+        reactorTask,
+        "reactor_relay",
+        REACTOR_STACK_BYTES,
+        NULL,
+        4,
+        reactorTaskStack,
+        &reactorTCB,
+        1
+    );
 
     csrfToken = esp_random();
     if (csrfToken == 0) csrfToken = 0x5A33C1F9;
@@ -2128,7 +3148,20 @@ void setup() {
     }
     loadCacheFromNvs();
 
-    // 1. Полное отключение Wi-Fi для экономии ~50 КБ внутренней SRAM
+#ifdef BOARD_HAS_PSRAM
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
+        if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+            applyCleanDns();
+            if (proxyListenFd < 0) proxyListenFd = createListenSocket(PROXY_PORT);
+            logPrintf("[WIFI] IP: %s | Port: %u | ListenFD: %d | SRAM: %uKB",
+                      WiFi.localIP().toString().c_str(), PROXY_PORT, proxyListenFd, (unsigned)(ESP.getFreeHeap() / 1024));
+        }
+    });
+    WiFi.begin(SECRET_WIFI_SSID, SECRET_WIFI_PASSWORD);
+#else
+    // 1. Полное отключение Wi-Fi для экономии ~50 КБ внутренней SRAM на WT32-ETH01
     WiFi.mode(WIFI_OFF);
     esp_wifi_stop();
     esp_wifi_deinit();
@@ -2151,10 +3184,11 @@ void setup() {
                 break;
             case ARDUINO_EVENT_ETH_GOT_IP:
                 applyCleanDns();
-                logPrintf("[ETH] Link UP! IP: %s | Port: %u | SRAM: %uKB",
-                          ETH.localIP().toString().c_str(), PROXY_PORT, (unsigned)(ESP.getFreeHeap() / 1024));
-                proxyServer.begin();
-                proxyServer.setNoDelay(true);
+                if (proxyListenFd < 0) {
+                    proxyListenFd = createListenSocket(PROXY_PORT);
+                }
+                logPrintf("[ETH] Link UP! IP: %s | Port: %u | ListenFD: %d | SRAM: %uKB",
+                          ETH.localIP().toString().c_str(), PROXY_PORT, proxyListenFd, (unsigned)(ESP.getFreeHeap() / 1024));
                 break;
             case ARDUINO_EVENT_ETH_DISCONNECTED:
                 logPrintf("[ETH] Cable disconnected!");
@@ -2170,6 +3204,7 @@ void setup() {
     // 4. Статическая конфигурация и запуск LAN8720A
     ETH.config(STATIC_IP, GATEWAY_IP, SUBNET_MASK, DNS_SERVER_1, DNS_SERVER_2);
     ETH.begin(ETH_PHY_ADDR, ETH_PHY_POWER, ETH_PHY_MDC, ETH_PHY_MDIO, ETH_PHY_TYPE, ETH_CLK_MODE);
+#endif
 
     if (mdns_init() == ESP_OK) {
         mdns_hostname_set("wt32eth");
@@ -2188,8 +3223,8 @@ void setup() {
     #endif
     esp_task_wdt_add(NULL);
 
-    logPrintf("WT32-ETH01 Init OK! Static Worker Pool [%d tasks] | Free Heap: %uKB",
-              MAX_CLIENTS, (unsigned)(ESP.getFreeHeap() / 1024));
+    logPrintf("WT32-ETH01 Init OK! Reactor [%d] + HS [%d] + WS [%d] + Mgmt | Heap: %uKB",
+              MAX_RELAY_SESSIONS, MAX_HANDSHAKE_WORKERS, MAX_WS_SLOTS, (unsigned)(ESP.getFreeHeap() / 1024));
 }
 
 void loop() {
@@ -2201,34 +3236,90 @@ void loop() {
         logPrintf("=== Saved cache to NVS ===");
     }
 
-    WiFiClient newClient = proxyServer.available();
-    if (newClient) {
-        if (xSemaphoreTake(clientSlots, 200 / portTICK_PERIOD_MS) == pdTRUE) {
-            int slotIdx = acquireSlotIndex();
-            if (slotIdx >= 0) {
-                clientSlotPool[slotIdx] = newClient;
-                if (xQueueSend(workerQueues[slotIdx], &slotIdx, 0) != pdTRUE) {
-                    clientSlotPool[slotIdx].stop();
-                    clientSlotPool[slotIdx] = WiFiClient();
-                    releaseSlotIndex(slotIdx);
-                    closeSocketGraceful(newClient);
-                    xSemaphoreGive(clientSlots);
-                }
-            } else {
-                closeSocketGraceful(newClient);
-                xSemaphoreGive(clientSlots);
+    // 1. Неблокирующий приём новых TCP-соединений в pendingAccepts (без утечек shared_ptr WiFiClient)
+    if (proxyListenFd >= 0) {
+        for (int i = 0; i < MAX_PENDING_ACCEPTS; i++) {
+            if (!pendingAccepts[i].inUse) {
+                int newFd = accept(proxyListenFd, NULL, NULL);
+                if (newFd < 0) break;
+                setNonBlocking(newFd, true);
+                int nodelay = 1;
+                setsockopt(newFd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                pendingAccepts[i].fd = newFd;
+                pendingAccepts[i].acceptMs = millis();
+                pendingAccepts[i].inUse = true;
             }
-        } else {
-            // Мягкий ответ HTTP 503 вместо жесткого TCP RST:
-            // браузер повторяет попытку, не помечая прокси как упавший и не уходя в DIRECT!
-            int nfd = newClient.fd();
-            if (nfd >= 0) {
-                const char* busyResp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
-                sendAll(nfd, (const uint8_t*)busyResp, strlen(busyResp), 0);
-            }
-            closeSocketGraceful(newClient);
         }
     }
 
-    vTaskDelay(2 / portTICK_PERIOD_MS);
+    // 2. Мгновенная маршрутизация: GET /proxy.pac -> mgmtTask (вне очереди прокси!), CONNECT/SOCKS5 -> HS workers
+    uint32_t now = millis();
+    for (int i = 0; i < MAX_PENDING_ACCEPTS; i++) {
+        if (!pendingAccepts[i].inUse) continue;
+        int fd = pendingAccepts[i].fd;
+
+        uint8_t peekBuf[8];
+        int r = recv(fd, peekBuf, sizeof(peekBuf), MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            closeFdAbort(pendingAccepts[i].fd);
+            pendingAccepts[i].inUse = false;
+            continue;
+        }
+        if (r < 0) {
+            if (now - pendingAccepts[i].acceptMs > 2000UL) {
+                closeFdAbort(pendingAccepts[i].fd);
+                pendingAccepts[i].inUse = false;
+            }
+            continue;
+        }
+
+        bool isSocks5 = (r >= 1 && peekBuf[0] == 0x05);
+        bool isHttpGet = (r >= 4 && memcmp(peekBuf, "GET ", 4) == 0) ||
+                         (r >= 5 && memcmp(peekBuf, "HEAD ", 5) == 0);
+        bool isConnect = (r >= 8 && memcmp(peekBuf, "CONNECT ", 8) == 0);
+
+        if (isHttpGet) {
+            if (xQueueSend(mgmtFdQueue, &fd, 0) == pdTRUE) {
+                pendingAccepts[i].fd = -1;
+                pendingAccepts[i].inUse = false;
+            } else if (now - pendingAccepts[i].acceptMs > 1000UL) {
+                const char* busyResp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
+                send(fd, busyResp, strlen(busyResp), MSG_DONTWAIT);
+                closeFdFinQuick(pendingAccepts[i].fd);
+                pendingAccepts[i].inUse = false;
+            }
+            continue;
+        }
+
+        if (isSocks5 || isConnect) {
+            if (xSemaphoreTake(hsSlots, 0) == pdTRUE) {
+                if (xQueueSend(incomingFdQueue, &fd, 0) == pdTRUE) {
+                    pendingAccepts[i].fd = -1;
+                    pendingAccepts[i].inUse = false;
+                } else {
+                    xSemaphoreGive(hsSlots);
+                }
+            } else if (now - pendingAccepts[i].acceptMs > 300UL) {
+                if (isConnect) {
+                    const char* busyResp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
+                    send(fd, busyResp, strlen(busyResp), MSG_DONTWAIT);
+                }
+                closeFdFinQuick(pendingAccepts[i].fd);
+                pendingAccepts[i].inUse = false;
+            }
+            continue;
+        }
+
+        if (r >= 8 || (now - pendingAccepts[i].acceptMs > 200UL)) {
+            if (xQueueSend(mgmtFdQueue, &fd, 0) == pdTRUE) {
+                pendingAccepts[i].fd = -1;
+                pendingAccepts[i].inUse = false;
+            } else {
+                closeFdAbort(pendingAccepts[i].fd);
+                pendingAccepts[i].inUse = false;
+            }
+        }
+    }
+
+    vTaskDelay(1 / portTICK_PERIOD_MS);
 }
